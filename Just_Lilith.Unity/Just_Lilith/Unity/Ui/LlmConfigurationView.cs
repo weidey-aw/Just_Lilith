@@ -1036,8 +1036,10 @@ public sealed class LlmConfigurationView : MonoBehaviour
 		canvasScaler.matchWidthOrHeight = 0.5f;
 		_uiRoot.AddComponent<GraphicRaycaster>();
 		_settingsPanelHome = _uiRoot.transform;
-		_settingsPanel = RectObject("NativeApiSettingsPage", _uiRoot.transform, new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f), new Vector2(436f, 390f), Vector2.zero);
-		AddImage(_settingsPanel, new Color(0.07f, 0.07f, 0.07f, 0.94f));
+		// 尺寸直接按 MOD 页「模型 / API」分组的内容区来（764x626）：整页都是这一个面板，
+		// 不再套一层 436x390 的小窗，也不再在面板外堆说明文字。
+		_settingsPanel = RectObject("NativeApiSettingsPage", _uiRoot.transform, new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f), new Vector2(764f, 626f), Vector2.zero);
+		AddImage(_settingsPanel, new Color(0.1f, 0.1f, 0.1f, 0.98f));
 		GameObject gameObject = RectObject("Viewport", _settingsPanel.transform, Vector2.zero, Vector2.one, Vector2.zero, Vector2.zero);
 		RectTransform component = gameObject.GetComponent<RectTransform>();
 		component.offsetMin = Vector2.zero;
@@ -1051,10 +1053,11 @@ public sealed class LlmConfigurationView : MonoBehaviour
 		_settingsContent.anchorMax = new Vector2(0.5f, 1f);
 		_settingsContent.pivot = new Vector2(0.5f, 1f);
 		_settingsContent.anchoredPosition = Vector2.zero;
-		_settingsContent.sizeDelta = new Vector2(412f, 390f);
-		CreateText(_settingsContent, "Title", "API 设置", 18, TextAnchor.MiddleLeft, new Vector2(8f, -2f), new Vector2(260f, 28f), FontStyle.Bold);
-		_activeSummary = CreateText(_settingsContent, "ActiveSummary", "顶部配置尚未完成。", 13, TextAnchor.MiddleLeft, new Vector2(8f, -65f), new Vector2(396f, 22f), FontStyle.Normal, Muted);
-		_globalStatus = CreateText(_settingsContent, "GlobalStatus", "正在载入配置…", 12, TextAnchor.UpperLeft, new Vector2(8f, -354f), new Vector2(396f, 32f), FontStyle.Normal, Muted);
+		_settingsContent.sizeDelta = new Vector2(764f, 626f);
+		CreateText(_settingsContent, "Title", "模型 / API 配置", 18, TextAnchor.MiddleLeft, new Vector2(16f, -8f), new Vector2(420f, 30f), FontStyle.Bold);
+		CreateText(_settingsContent, "TitleHint", "三套配置按从上到下的顺序生效，最上面那套是当前生效的。", 12, TextAnchor.MiddleRight, new Vector2(436f, -8f), new Vector2(312f, 30f), FontStyle.Normal, Muted);
+		_activeSummary = CreateText(_settingsContent, "ActiveSummary", "当前生效：-", 13, TextAnchor.MiddleLeft, new Vector2(16f, -42f), new Vector2(732f, 20f), FontStyle.Normal, Muted);
+		_globalStatus = CreateText(_settingsContent, "GlobalStatus", "正在载入配置…", 12, TextAnchor.UpperLeft, new Vector2(16f, -590f), new Vector2(732f, 28f), FontStyle.Normal, Muted);
 		_globalStatus.horizontalOverflow = HorizontalWrapMode.Wrap;
 		_reply = CreateText(_settingsContent, "ReplyState", "", 1, TextAnchor.UpperLeft, Vector2.zero, Vector2.one);
 		_reply.gameObject.SetActive(value: false);
@@ -1106,7 +1109,7 @@ public sealed class LlmConfigurationView : MonoBehaviour
 		{
 			return value;
 		}
-		Button button = CreateButton(_settingsContent, "ProfileSelector-" + profileId, profileId, new Vector2(8f, -32f), new Vector2(128f, 29f), delegate
+		Button button = CreateButton(_settingsContent, "ProfileSelector-" + profileId, profileId, new Vector2(16f, -66f), new Vector2(240f, 38f), delegate
 		{
 			SelectVisibleProfile(profileId);
 		});
@@ -1117,42 +1120,30 @@ public sealed class LlmConfigurationView : MonoBehaviour
 			_visibleProfileId = profileId;
 		}
 		_nativeSkinRootId = 0;
-		GameObject gameObject = RectObject("Profile-" + profileId, _settingsContent, new Vector2(0f, 1f), new Vector2(0f, 1f), new Vector2(412f, 258f), new Vector2(0f, -91f));
+		GameObject gameObject = RectObject("Profile-" + profileId, _settingsContent, new Vector2(0f, 1f), new Vector2(0f, 1f), new Vector2(764f, 480f), new Vector2(0f, -110f));
 		Image rootImage = AddImage(gameObject, RowBackground);
 		Outline outline = gameObject.AddComponent<Outline>();
 		outline.effectColor = new Color(0.02f, 0.02f, 0.02f, 1f);
 		outline.effectDistance = new Vector2(1f, -1f);
-		Text title = CreateText(gameObject.transform, "Title", profileId, 15, TextAnchor.MiddleLeft, new Vector2(8f, -4f), new Vector2(316f, 28f), FontStyle.Bold);
-		Button moveUp = CreateButton(gameObject.transform, "MoveUp", "←", new Vector2(330f, -3f), new Vector2(34f, 29f), delegate
+		Text title = CreateText(gameObject.transform, "Title", profileId, 16, TextAnchor.MiddleLeft, new Vector2(16f, -12f), new Vector2(552f, 28f), FontStyle.Bold);
+		Button moveUp = CreateButton(gameObject.transform, "MoveUp", "上移", new Vector2(600f, -14f), new Vector2(70f, 30f), delegate
 		{
 			_callbacks.MoveProfileRequested?.Invoke(profileId, -1);
 		});
-		Button moveDown = CreateButton(gameObject.transform, "MoveDown", "→", new Vector2(368f, -3f), new Vector2(34f, 29f), delegate
+		Button moveDown = CreateButton(gameObject.transform, "MoveDown", "下移", new Vector2(676f, -14f), new Vector2(70f, 30f), delegate
 		{
 			_callbacks.MoveProfileRequested?.Invoke(profileId, 1);
 		});
-		Text text = CreateText(gameObject.transform, "Status", "尚未载入", 10, TextAnchor.MiddleLeft, new Vector2(8f, -30f), new Vector2(394f, 18f), FontStyle.Normal, Muted);
+		Text text = CreateText(gameObject.transform, "Status", "尚未载入", 12, TextAnchor.MiddleLeft, new Vector2(16f, -44f), new Vector2(730f, 20f), FontStyle.Normal, Muted);
 		text.horizontalOverflow = HorizontalWrapMode.Wrap;
-		Button save = CreateButton(gameObject.transform, "Save", "保存并检测", new Vector2(8f, -50f), new Vector2(154f, 26f), delegate
-		{
-			if (_rows.TryGetValue(profileId, out ProfileWidgets value3))
-			{
-				_callbacks.SaveProfileRequested?.Invoke(Gather(value3));
-			}
-		});
-		Button refresh = CreateButton(gameObject.transform, "Refresh", "刷新", new Vector2(166f, -50f), new Vector2(108f, 26f), delegate
-		{
-			_callbacks.RefreshProfileRequested?.Invoke(profileId);
-		});
-		Button cancel = CreateButton(gameObject.transform, "Cancel", "取消", new Vector2(278f, -50f), new Vector2(124f, 26f), delegate
-		{
-			_callbacks.CancelConnectionRequested?.Invoke();
-		});
-		CreateText(gameObject.transform, "UrlLabel", "URL", 12, TextAnchor.MiddleLeft, new Vector2(8f, -80f), new Vector2(38f, 28f), FontStyle.Normal, Muted);
-		InputField inputField = CreateInput(gameObject.transform, "Url", "https://HOST/v1（本机可 http）", new Vector2(48f, -80f), new Vector2(354f, 28f), password: false, 2048);
-		CreateText(gameObject.transform, "KeyLabel", "API", 12, TextAnchor.MiddleLeft, new Vector2(8f, -112f), new Vector2(38f, 28f), FontStyle.Normal, Muted);
-		InputField inputField2 = CreateInput(gameObject.transform, "ApiKey", "输入 API Key", new Vector2(48f, -112f), new Vector2(354f, 28f), password: true, 8192);
-		Button protocolButton = CreateButton(gameObject.transform, "Protocol", "Chat Completions", new Vector2(8f, -176f), new Vector2(132f, 28f), delegate
+		// 接入地址
+		CreateText(gameObject.transform, "UrlLabel", "接入地址", 13, TextAnchor.MiddleLeft, new Vector2(16f, -76f), new Vector2(92f, 34f), FontStyle.Normal, Color.white);
+		InputField inputField = CreateInput(gameObject.transform, "Url", "https://api.openai.com/v1", new Vector2(112f, -76f), new Vector2(636f, 34f), password: false, 2048);
+		Text urlHint = CreateText(gameObject.transform, "UrlHint", "OpenAI 兼容地址；官方一般以 /v1 结尾，本机服务可以用 http。", 11, TextAnchor.MiddleLeft, new Vector2(112f, -114f), new Vector2(636f, 16f), FontStyle.Normal, Muted);
+		urlHint.horizontalOverflow = HorizontalWrapMode.Wrap;
+		// 接口协议：captions 会写成「Chat Completions（推荐）/ Responses（实验）」
+		CreateText(gameObject.transform, "ProtocolLabel", "接口协议", 13, TextAnchor.MiddleLeft, new Vector2(16f, -140f), new Vector2(92f, 34f), FontStyle.Normal, Color.white);
+		Button protocolButton = CreateButton(gameObject.transform, "Protocol", "Chat Completions（推荐）", new Vector2(112f, -140f), new Vector2(260f, 34f), delegate
 		{
 			if (_rows.TryGetValue(profileId, out ProfileWidgets value3))
 			{
@@ -1161,40 +1152,69 @@ public sealed class LlmConfigurationView : MonoBehaviour
 				NotifyDraft(value3);
 			}
 		});
-		CreateText(gameObject.transform, "SearchLabel", "模型", 12, TextAnchor.MiddleLeft, new Vector2(8f, -144f), new Vector2(38f, 28f), FontStyle.Normal, Muted);
-		InputField inputField3 = CreateInput(gameObject.transform, "Search", "搜索", new Vector2(48f, -144f), new Vector2(104f, 28f), password: false, 256);
-		Button modelButton = CreateButton(gameObject.transform, "Model", "尚未检测模型", new Vector2(156f, -144f), new Vector2(176f, 28f), delegate
+		Text protocolHint = CreateText(gameObject.transform, "ProtocolHint", "Chat Completions 兼容性最好；Responses 只有部分服务支持。", 11, TextAnchor.MiddleLeft, new Vector2(384f, -140f), new Vector2(364f, 16f), FontStyle.Normal, Muted);
+		protocolHint.horizontalOverflow = HorizontalWrapMode.Wrap;
+		// API Key
+		CreateText(gameObject.transform, "KeyLabel", "API Key", 13, TextAnchor.MiddleLeft, new Vector2(16f, -184f), new Vector2(92f, 34f), FontStyle.Normal, Color.white);
+		InputField inputField2 = CreateInput(gameObject.transform, "ApiKey", "输入 API Key", new Vector2(112f, -184f), new Vector2(636f, 34f), password: true, 8192);
+		Text keyHint = CreateText(gameObject.transform, "KeyHint", "已保存的 Key 留空 = 不修改；保存时会重新校验并拉取模型列表。", 11, TextAnchor.MiddleLeft, new Vector2(112f, -222f), new Vector2(636f, 16f), FontStyle.Normal, Muted);
+		keyHint.horizontalOverflow = HorizontalWrapMode.Wrap;
+		// 模型
+		CreateText(gameObject.transform, "ModelLabel", "模型", 13, TextAnchor.MiddleLeft, new Vector2(16f, -248f), new Vector2(92f, 34f), FontStyle.Normal, Color.white);
+		InputField inputField3 = CreateInput(gameObject.transform, "Search", "搜索模型", new Vector2(112f, -248f), new Vector2(180f, 34f), password: false, 256);
+		Button modelButton = CreateButton(gameObject.transform, "Model", "尚未检测模型", new Vector2(300f, -248f), new Vector2(360f, 34f), delegate
 		{
 			CycleModel(profileId, 1);
 		});
-		Button modelUp = CreateButton(gameObject.transform, "ModelUp", "◀", new Vector2(336f, -144f), new Vector2(32f, 28f), delegate
+		Button modelUp = CreateButton(gameObject.transform, "ModelUp", "◀", new Vector2(668f, -248f), new Vector2(34f, 34f), delegate
 		{
 			CycleModel(profileId, -1);
 		});
-		Button modelDown = CreateButton(gameObject.transform, "ModelDown", "▶", new Vector2(372f, -144f), new Vector2(30f, 28f), delegate
+		Button modelDown = CreateButton(gameObject.transform, "ModelDown", "▶", new Vector2(706f, -248f), new Vector2(34f, 34f), delegate
 		{
 			CycleModel(profileId, 1);
 		});
-		Button reasonMode = CreateButton(gameObject.transform, "ReasonMode", "自动最低", new Vector2(144f, -176f), new Vector2(116f, 28f), delegate
+		Button refresh = CreateButton(gameObject.transform, "Refresh", "重新拉取模型列表", new Vector2(112f, -290f), new Vector2(200f, 30f), delegate
+		{
+			_callbacks.RefreshProfileRequested?.Invoke(profileId);
+		});
+		// 推理
+		CreateText(gameObject.transform, "ReasonLabel", "推理参数", 13, TextAnchor.MiddleLeft, new Vector2(16f, -334f), new Vector2(92f, 34f), FontStyle.Normal, Color.white);
+		Button reasonMode = CreateButton(gameObject.transform, "ReasonMode", "自动（最低可用档）", new Vector2(112f, -334f), new Vector2(200f, 34f), delegate
 		{
 			CycleReasonMode(profileId);
 		});
-		Button reasonEffort = CreateButton(gameObject.transform, "ReasonEffort", "low", new Vector2(264f, -176f), new Vector2(68f, 28f), delegate
+		CreateText(gameObject.transform, "EffortLabel", "思考等级", 13, TextAnchor.MiddleLeft, new Vector2(328f, -334f), new Vector2(80f, 34f), FontStyle.Normal, Color.white);
+		Button reasonEffort = CreateButton(gameObject.transform, "ReasonEffort", "low", new Vector2(412f, -334f), new Vector2(120f, 34f), delegate
 		{
 			CycleReasonEffort(profileId, 1);
 		});
-		Button effortUp = CreateButton(gameObject.transform, "EffortUp", "◀", new Vector2(336f, -176f), new Vector2(32f, 28f), delegate
+		Button effortUp = CreateButton(gameObject.transform, "EffortUp", "◀", new Vector2(540f, -334f), new Vector2(34f, 34f), delegate
 		{
 			CycleReasonEffort(profileId, -1);
 		});
-		Button effortDown = CreateButton(gameObject.transform, "EffortDown", "▶", new Vector2(372f, -176f), new Vector2(30f, 28f), delegate
+		Button effortDown = CreateButton(gameObject.transform, "EffortDown", "▶", new Vector2(578f, -334f), new Vector2(34f, 34f), delegate
 		{
 			CycleReasonEffort(profileId, 1);
 		});
-		Text reasonKnown = CreateText(gameObject.transform, "ReasonKnown", "", 11, TextAnchor.MiddleLeft, new Vector2(8f, -210f), new Vector2(112f, 38f), FontStyle.Normal, Muted);
-		Text text2 = CreateText(gameObject.transform, "ReasonDescription", "选择模型后显示推理策略。", 11, TextAnchor.UpperLeft, new Vector2(122f, -210f), new Vector2(280f, 38f), FontStyle.Normal, Muted);
+		Text reasonHint = CreateText(gameObject.transform, "ReasonHint", "自动 = 按模型能力挑最低可用档；不发送 = 请求里不带推理参数；自定义 = 手动选思考等级。", 11, TextAnchor.MiddleLeft, new Vector2(112f, -372f), new Vector2(636f, 16f), FontStyle.Normal, Muted);
+		reasonHint.horizontalOverflow = HorizontalWrapMode.Wrap;
+		Text reasonKnown = CreateText(gameObject.transform, "ReasonKnown", "", 11, TextAnchor.MiddleLeft, new Vector2(16f, -398f), new Vector2(104f, 30f), FontStyle.Normal, Muted);
+		Text text2 = CreateText(gameObject.transform, "ReasonDescription", "选择模型后显示推理策略。", 11, TextAnchor.MiddleLeft, new Vector2(126f, -398f), new Vector2(622f, 30f), FontStyle.Normal, Muted);
 		text2.horizontalOverflow = HorizontalWrapMode.Wrap;
 		text2.verticalOverflow = VerticalWrapMode.Truncate;
+		// 操作
+		Button save = CreateButton(gameObject.transform, "Save", "保存并检测", new Vector2(16f, -436f), new Vector2(170f, 36f), delegate
+		{
+			if (_rows.TryGetValue(profileId, out ProfileWidgets value3))
+			{
+				_callbacks.SaveProfileRequested?.Invoke(Gather(value3));
+			}
+		});
+		Button cancel = CreateButton(gameObject.transform, "Cancel", "取消请求", new Vector2(196f, -436f), new Vector2(130f, 36f), delegate
+		{
+			_callbacks.CancelConnectionRequested?.Invoke();
+		});
 		ProfileWidgets rowWidgets = new ProfileWidgets(profileId, gameObject, rootImage, outline, title, text, inputField, inputField2, inputField3, protocolButton, modelButton, modelUp, modelDown, reasonMode, reasonEffort, effortUp, effortDown, reasonKnown, text2, moveUp, moveDown, save, refresh, cancel);
 		_rows.Add(profileId, rowWidgets);
 		inputField.onValueChanged.AddListener((Action<string>)delegate
@@ -1266,12 +1286,12 @@ public sealed class LlmConfigurationView : MonoBehaviour
 	[HideFromIl2Cpp]
 	private void SetRowPosition(ProfileWidgets row, int index)
 	{
-		row.Root.GetComponent<RectTransform>().anchoredPosition = new Vector2(0f, -91f);
+		row.Root.GetComponent<RectTransform>().anchoredPosition = new Vector2(0f, -110f);
 		row.Order = index;
 		if (_profileSelectors.TryGetValue(row.ProfileId, out ProfileSelectorWidgets value))
 		{
 			value.Order = index;
-			value.Button.GetComponent<RectTransform>().anchoredPosition = new Vector2(8 + index * 134, -32f);
+			value.Button.GetComponent<RectTransform>().anchoredPosition = new Vector2(16 + index * 244, -66f);
 			UpdateProfileSelectorCaption(row.ProfileId);
 		}
 		RefreshProfileVisibility();
@@ -1399,14 +1419,14 @@ public sealed class LlmConfigurationView : MonoBehaviour
 
 	private static void UpdateProtocolCaption(ProfileWidgets row)
 	{
-		row.ProtocolButtonText.text = ((row.Protocol == "responses") ? "Responses" : "Chat Completions");
+		row.ProtocolButtonText.text = ((row.Protocol == "responses") ? "Responses（实验）" : "Chat Completions（推荐）");
 	}
 
 	private static void UpdateReasoningCaptions(ProfileWidgets row)
 	{
 		Text reasonModeText = row.ReasonModeText;
 		string reasoningMode = row.ReasoningMode;
-		string text = ((reasoningMode == "omit") ? "不发送推理参数" : ((!(reasoningMode == "custom")) ? "自动最低" : "自定义推理"));
+		string text = ((reasoningMode == "omit") ? "不发送推理参数" : ((!(reasoningMode == "custom")) ? "自动（最低可用档）" : "自定义"));
 		reasonModeText.text = text;
 		row.ReasonEffortText.text = ((row.ReasoningMode == "custom") ? row.ReasoningEffort : "—");
 	}
@@ -2213,7 +2233,8 @@ public sealed class LlmConfigurationView : MonoBehaviour
 			rect.anchorMax = new Vector2(0.5f, 0.5f);
 			rect.pivot = new Vector2(0.5f, 0.5f);
 			rect.anchoredPosition = Vector2.zero;
-			rect.sizeDelta = new Vector2(436f, 390f);
+			// 页签宽度跟 MOD 页内容区一致（764x626），旧注入那条路上也不会再挤回 436x390。
+			rect.sizeDelta = new Vector2(764f, 626f);
 			rect.localScale = Vector3.one;
 			rect.localRotation = Quaternion.identity;
 		}
@@ -3215,11 +3236,7 @@ public sealed class LlmConfigurationView : MonoBehaviour
 		}
 		try
 		{
-			Transform skinRoot = ResolveModSkinRoot();
-			if (skinRoot != null)
-			{
-				ApplyNativePageSkin(skinRoot);
-			}
+			// 不再套原版皮肤：MOD 页其它分组都是自绘深色扁平风，这里跟着一起用同一套配色。
 			_settingsPanel.transform.SetParent(parent, worldPositionStays: false);
 			_settingsPanel.transform.localScale = Vector3.one;
 			_settingsPanel.transform.localRotation = Quaternion.identity;
@@ -3230,7 +3247,7 @@ public sealed class LlmConfigurationView : MonoBehaviour
 				rect.anchorMax = new Vector2(0f, 1f);
 				rect.pivot = new Vector2(0f, 1f);
 				rect.anchoredPosition = Vector2.zero;
-				rect.sizeDelta = new Vector2(436f, 390f);
+				rect.sizeDelta = new Vector2(764f, 626f);
 			}
 			SetLayerRecursively(_settingsPanel.transform, parent.gameObject.layer);
 			_settingsPanel.SetActive(value: true);

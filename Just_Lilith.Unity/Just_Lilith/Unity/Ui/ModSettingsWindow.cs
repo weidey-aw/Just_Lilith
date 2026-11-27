@@ -539,14 +539,14 @@ internal sealed class ModSettingsWindow
 
 	private void BuildApiGroup(Transform group)
 	{
-		CreateText(group, "ApiHeader", "模型（API / LLM）", 15, TextAnchor.MiddleLeft, new Vector2(0f, -4f), new Vector2(400f, 24f), FontStyle.Bold, Color.white);
-		_apiHint = CreateText(group, "ApiHint", "", 12, TextAnchor.UpperLeft, new Vector2(0f, -34f), new Vector2(ContentWidth, 56f), FontStyle.Normal, Muted);
+		// 整个分组交给自建的「模型 / API 配置」面板：它自带标题、说明、状态行，
+		// 764x626 全部归面板用，不再在面板外再堆一圈说明文字。
+		_apiHost = RectObject("ApiHost", group, new Vector2(0f, 1f), new Vector2(0f, 1f), new Vector2(ContentWidth, ContentHeight), Vector2.zero);
+		// 只有接管失败 / 还在用旧注入时才显示这条提示。
+		_apiHint = CreateText(group, "ApiHint", "", 12, TextAnchor.UpperLeft, new Vector2(0f, -120f), new Vector2(ContentWidth, 160f), FontStyle.Normal, Muted);
 		_apiHint.horizontalOverflow = HorizontalWrapMode.Wrap;
 		_apiHint.verticalOverflow = VerticalWrapMode.Overflow;
-		_apiHost = RectObject("ApiHost", group, new Vector2(0f, 1f), new Vector2(0f, 1f), new Vector2(436f, 390f), new Vector2(0f, -96f));
-		Text note = CreateText(group, "ApiNote", "三套配置从上到下依次生效；每行改完点行内的「保存」才会写盘。\n顶部那行「顶部配置尚未完成」是当前生效状态。", 12, TextAnchor.UpperLeft, new Vector2(460f, -100f), new Vector2(300f, 120f), FontStyle.Normal, Muted);
-		note.horizontalOverflow = HorizontalWrapMode.Wrap;
-		note.verticalOverflow = VerticalWrapMode.Overflow;
+		_apiHint.gameObject.SetActive(false);
 	}
 
 	private void BuildAgentGroup(Transform group)
@@ -746,6 +746,7 @@ internal sealed class ModSettingsWindow
 		{
 			if (_apiHint != null)
 			{
+				_apiHint.gameObject.SetActive(true);
 				_apiHint.text = "旧的注入还开着（ui.legacy_native_injection = true）：三套 API 配置仍在游戏本体设置页的「API 设置」页签里。\n把基础项配置里的 ui.legacy_native_injection 改成 false，这里就会接管，游戏本体设置页也会变回原版。";
 			}
 			return;
@@ -753,7 +754,8 @@ internal sealed class ModSettingsWindow
 		_apiAttached = _owner.ModAttachApiPanel(_apiHost.transform);
 		if (_apiHint != null)
 		{
-			_apiHint.text = _apiAttached ? "三套 API 配置 + 顶部状态都在这儿；改动只在点各行的「保存」后生效。" : "API 设置面板没能挂上来，请查看插件日志（module=ModUI）。";
+			_apiHint.gameObject.SetActive(!_apiAttached);
+			_apiHint.text = _apiAttached ? "" : "API 设置面板没能挂上来，请查看插件日志（module=ModUI）。";
 		}
 		if (_apiAttached)
 		{
