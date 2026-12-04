@@ -276,7 +276,7 @@ public sealed class LlmConfigurationView : MonoBehaviour
 
 	private string _lastGlobalStatus = "正在载入配置…";
 
-	private string _lastActiveSummary = "顶部配置尚未完成。";
+	private string _activeProfileSummary = "首位配置尚未完成。";
 
 	private string _lastReply = "";
 
@@ -677,11 +677,10 @@ public sealed class LlmConfigurationView : MonoBehaviour
 			}
 			RefreshProfileVisibility();
 			_lastGlobalStatus = state.GlobalStatus;
-			_lastActiveSummary = state.ActiveSummary;
 			_lastReply = state.Reply;
 			_globalStatus.text = state.GlobalStatus;
 			_globalStatus.color = (LooksLikeError(state.GlobalStatus) ? Bad : Accent);
-			_activeSummary.text = state.ActiveSummary;
+			SetActiveSummary(state.ActiveSummary);
 			_reply.text = state.Reply;
 		}
 		finally
@@ -744,11 +743,8 @@ public sealed class LlmConfigurationView : MonoBehaviour
 	[HideFromIl2Cpp]
 	public void SetActiveSummary(string summary)
 	{
-		_lastActiveSummary = summary;
-		if (_activeSummary != null)
-		{
-			_activeSummary.text = summary;
-		}
+		_activeProfileSummary = summary;
+		RefreshProfileSummary();
 	}
 
 	[HideFromIl2Cpp]
@@ -1055,7 +1051,7 @@ public sealed class LlmConfigurationView : MonoBehaviour
 		_settingsContent.anchoredPosition = Vector2.zero;
 		_settingsContent.sizeDelta = new Vector2(764f, 626f);
 		CreateText(_settingsContent, "Title", "模型 / API 配置", 18, TextAnchor.MiddleLeft, new Vector2(16f, -8f), new Vector2(420f, 30f), FontStyle.Bold);
-		CreateText(_settingsContent, "TitleHint", "三套配置按从上到下的顺序生效，最上面那套是当前生效的。", 12, TextAnchor.MiddleRight, new Vector2(436f, -8f), new Vector2(312f, 30f), FontStyle.Normal, Muted);
+		CreateText(_settingsContent, "TitleHint", "点击标签查看配置，使用上移和下移调整优先级。", 12, TextAnchor.MiddleRight, new Vector2(436f, -8f), new Vector2(312f, 30f), FontStyle.Normal, Muted);
 		_activeSummary = CreateText(_settingsContent, "ActiveSummary", "当前生效：-", 13, TextAnchor.MiddleLeft, new Vector2(16f, -42f), new Vector2(732f, 20f), FontStyle.Normal, Muted);
 		_globalStatus = CreateText(_settingsContent, "GlobalStatus", "正在载入配置…", 12, TextAnchor.UpperLeft, new Vector2(16f, -590f), new Vector2(732f, 28f), FontStyle.Normal, Muted);
 		_globalStatus.horizontalOverflow = HorizontalWrapMode.Wrap;
@@ -1320,6 +1316,24 @@ public sealed class LlmConfigurationView : MonoBehaviour
 		{
 			UpdateProfileSelectorCaption(key);
 		}
+		RefreshProfileSummary();
+	}
+
+	private void RefreshProfileSummary()
+	{
+		if (_activeSummary == null)
+		{
+			return;
+		}
+		if (_visibleProfileId == null || !_rows.TryGetValue(_visibleProfileId, out ProfileWidgets row) ||
+			!_profileSelectors.TryGetValue(_visibleProfileId, out ProfileSelectorWidgets selector))
+		{
+			_activeSummary.text = _activeProfileSummary;
+			return;
+		}
+		string model = string.IsNullOrWhiteSpace(row.Model) ? "未选择模型" : row.Model;
+		string draft = row.Dirty ? "（未保存）" : "";
+		_activeSummary.text = $"正在编辑：{selector.DisplayName} / {model}{draft}    |    {_activeProfileSummary}";
 	}
 
 	private void UpdateProfileSelectorCaption(string profileId)

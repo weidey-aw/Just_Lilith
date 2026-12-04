@@ -1358,14 +1358,14 @@ public sealed class LlmConfigurationController : IDisposable
 	{
 		if (_agentReady && _agentSettings.Enabled)
 		{
-			return "当前：莉莉丝 Agent（独立专属对话；普通聊天记忆保持不变）";
+			return "当前对话：莉莉丝 Agent";
 		}
 		LlmProfileSettings activeProfile = _settings.ActiveProfile;
 		if (!activeProfile.IsConfigured)
 		{
-			return "当前：" + activeProfile.DisplayName + " 尚未完成；不会自动改用下面的地址。";
+			return "聊天生效：" + activeProfile.DisplayName + "（配置未完成）";
 		}
-		return $"当前：{activeProfile.DisplayName} / {activeProfile.ModelId}（严格使用最上方配置）";
+		return $"聊天生效：{activeProfile.DisplayName} / {activeProfile.ModelId}";
 	}
 
 	private void UpdateBusy()
