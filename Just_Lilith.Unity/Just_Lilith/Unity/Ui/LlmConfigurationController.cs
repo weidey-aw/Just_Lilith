@@ -1376,12 +1376,14 @@ public sealed class LlmConfigurationController : IDisposable
 	/// <summary>是否正在生成（主动对话投放前要先问这个，避免两边同时写历史）。</summary>
 	internal bool IsGenerating => _chatBusy;
 
+	internal bool CanStartProactive => Volatile.Read(ref _stopped) == 0 && !_chatBusy && !_connectionBusy && _settings.ActiveProfile.IsConfigured;
+
 	/// <summary>
 	/// 主动对话的生成入口：复用 <see cref="SendAsync"/> 的那套"载入会话 → 拼上下文 → 请求 → 解析 → 落盘 → 发布"，
 	/// 但有三处不同：<b>不写 user 消息</b>（用 <see cref="ConversationContextBuilder.BuildProactive"/>）、
 	/// 落盘用 <see cref="ActiveConversationWorkspaceStore.AppendAmbientTurn"/>、<b>不调 _view.SetReply</b>。
 	/// 失败只记日志（<c>module=Proactive; event=skipped</c>），不弹窗、不写 UI 错误。
-	/// <paramref name="onDone"/> 保证在主线程之外被恰好调用一次。
+	/// <paramref name="onDone"/> 在主线程处理结果。
 	/// </summary>
 	internal void SendProactive(string instruction, Action<bool> onDone, string? sourceTag = null, Action<string?>? onReply = null)
 	{
@@ -1512,15 +1514,24 @@ public sealed class LlmConfigurationController : IDisposable
 		}
 		finally
 		{
-			_chatBusy = false;
-			_chatCommitting = false;
-			if (_chatCancellation == operation)
+			try
 			{
-				_chatCancellation = null;
+				await OnUi(() =>
+				{
+					if (_chatCancellation == operation)
+					{
+						_chatBusy = false;
+						_chatCommitting = false;
+						_chatCancellation = null;
+						UpdateBusy();
+					}
+					Complete(onDone, ok);
+				}).ConfigureAwait(false);
 			}
-			operation.Dispose();
-			UpdateBusy();
-			Complete(onDone, ok);
+			finally
+			{
+				operation.Dispose();
+			}
 		}
 	}
 
@@ -1539,78 +1550,47 @@ public sealed class LlmConfigurationController : IDisposable
 		}
 	}
 
-	/// <summary>
-	/// 窥屏转述（功能二方式 B）：把一张 JPEG 交给 <paramref name="visionProfileId"/> 指向的那套配置，
-	/// 拿回 ≤200 字的中文描述。与聊天共用 endpoint / 鉴权 / 回包解析，超时默认 20s。
-	/// <paramref name="onDone"/> 恰好回调一次；失败/超时/未配置都传 null（不弹窗、不刷 UI 错误）。
-	/// 截图与描述都不落盘，日志只记字符数。
-	/// </summary>
-	internal void TranscribeScreen(byte[] jpeg, string visionProfileId, int timeoutSeconds, Action<string?> onDone)
+	internal LlmProfileSettings? GetVisionProfile(string profileId)
 	{
-		ArgumentNullException.ThrowIfNull(jpeg, "jpeg");
-		if (Volatile.Read(ref _stopped) != 0)
+		if (string.IsNullOrWhiteSpace(profileId) || !TryFindProfile(profileId, out var profile) ||
+			!profile.IsConfigured || string.IsNullOrWhiteSpace(profile.ModelId))
 		{
-			CompleteText(onDone, null);
-			return;
+			return null;
 		}
-		LlmProfileSettings? visionProfile = null;
-		if (!string.IsNullOrWhiteSpace(visionProfileId))
-		{
-			foreach (LlmProfileSettings profile in _settings.Profiles)
-			{
-				if (string.Equals(profile.ProfileId, visionProfileId.Trim(), StringComparison.Ordinal))
-				{
-					visionProfile = profile;
-					break;
-				}
-			}
-		}
-		if (visionProfile == null || !visionProfile.IsConfigured)
-		{
-			LogProactiveSkipped("vision_unconfigured");
-			CompleteText(onDone, null);
-			return;
-		}
-		TranscribeScreenAsync(visionProfile, jpeg, timeoutSeconds, onDone);
-	}
-
-	private async Task TranscribeScreenAsync(LlmProfileSettings visionProfile, byte[] jpeg, int timeoutSeconds, Action<string?> onDone)
-	{
-		string? description = null;
 		try
 		{
-			using CancellationTokenSource cancellation = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
-			string raw = await _client.TranscribeImageAsync(visionProfile, _proactivePrompts.ScreenTranscribeSystem, _proactivePrompts.ScreenTranscribeUser, jpeg, TimeSpan.FromSeconds(Math.Clamp(timeoutSeconds, 5, 60)), cancellation.Token).ConfigureAwait(continueOnCapturedContext: false);
-			description = NormalizeScreenDescription(raw);
-			if (description == null)
-			{
-				LogProactiveSkipped("peek_empty");
-			}
-			else
-			{
-				ManualLogSource log = _log;
-				if (log != null)
-				{
-					// 隐私：只记长度，绝不记画面描述本身。
-					log.LogInfo("module=Proactive; event=peek_transcribed; chars=" + description.Length + "; text_logged=false");
-				}
-			}
+			LlmEndpoint.Normalize(profile.BaseUrl);
+			return profile;
+		}
+		catch (LlmException)
+		{
+			return null;
+		}
+	}
+
+	internal async Task<(string? Description, string? Error)> TranscribeScreenAsync(
+		byte[] jpeg, LlmProfileSettings visionProfile, int timeoutSeconds, CancellationToken token)
+	{
+		try
+		{
+			using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token, token);
+			ProactivePrompts prompts = _proactivePrompts;
+			string raw = await _client.TranscribeImageAsync(visionProfile, prompts.ScreenTranscribeSystem,
+				prompts.ScreenTranscribeUser, jpeg, TimeSpan.FromSeconds(timeoutSeconds), cancellation.Token).ConfigureAwait(false);
+			string? description = NormalizeScreenDescription(raw);
+			return (description, description == null ? "peek_empty" : null);
 		}
 		catch (OperationCanceledException)
 		{
-			LogProactiveSkipped("peek_cancelled");
+			return (null, "cancelled");
 		}
 		catch (LlmException error)
 		{
-			LogProactiveSkipped("peek_failed; code=" + error.Code);
+			return (null, error.StatusCode is 401 or 403 or 404 ? "vision_configuration" : error.Code);
 		}
-		catch (Exception error2)
+		catch (Exception error)
 		{
-			LogProactiveSkipped("peek_failed; code=" + error2.GetType().Name);
-		}
-		finally
-		{
-			CompleteText(onDone, description);
+			return (null, error.GetType().Name);
 		}
 	}
 
@@ -1631,21 +1611,6 @@ public sealed class LlmConfigurationController : IDisposable
 			text = text.Substring(0, 200).TrimEnd();
 		}
 		return (text.Length == 0) ? null : text;
-	}
-
-	private static void CompleteText(Action<string?> onDone, string? text)
-	{
-		if (onDone == null)
-		{
-			return;
-		}
-		try
-		{
-			onDone(text);
-		}
-		catch (Exception)
-		{
-		}
 	}
 
 	// 窥屏转述提示词（2.4）：从 prompts.json 读，服务热更新时由 SetProactivePrompts 换掉。

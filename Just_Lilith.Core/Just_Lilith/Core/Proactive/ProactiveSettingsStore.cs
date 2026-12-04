@@ -14,6 +14,7 @@ public static class ProactiveSettingsStore
 	private static readonly JsonSerializerOptions JsonOptions = new JsonSerializerOptions
 	{
 		WriteIndented = true,
+		Converters = { new JsonStringEnumConverter(JsonNamingPolicy.CamelCase, allowIntegerValues: false) },
 		DefaultIgnoreCondition = JsonIgnoreCondition.Never
 	};
 

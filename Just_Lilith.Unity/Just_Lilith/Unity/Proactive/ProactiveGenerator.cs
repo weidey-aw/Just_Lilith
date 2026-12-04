@@ -88,30 +88,15 @@ internal sealed class ProactiveGenerator
 		}
 	}
 
-	/// <summary>
-	/// 在"已启用且已实现"的来源里挑一个。
-	/// 窥屏按「权重 / 1000」直接当概率：1000 = 每轮都窥屏（仍受硬上限约束），
-	/// 没抽中窥屏时退回闲聊；闲聊也没开就本轮不开口。
-	/// </summary>
-	public AmbientCueSource? PickSource(ProactiveSettings settings)
+	public AmbientCueSource? PickAutomaticSource(ProactiveSettings settings, bool screenReady)
 	{
-		if (IsUsable(settings, AmbientCueSource.Screen))
+		bool idleEnabled = IsUsable(settings, AmbientCueSource.IdleChat);
+		if (screenReady && IsUsable(settings, AmbientCueSource.Screen) &&
+			(!idleEnabled || _random.Next(1000) < settings.Weights.Screen))
 		{
-			int weight = Math.Clamp(settings.Weights.Of(AmbientCueSource.Screen), 0, 1000);
-			if (weight >= 1000)
-			{
-				return AmbientCueSource.Screen;
-			}
-			if (weight > 0 && _random.Next(1000) < weight)
-			{
-				return AmbientCueSource.Screen;
-			}
+			return AmbientCueSource.Screen;
 		}
-		if (IsUsable(settings, AmbientCueSource.IdleChat))
-		{
-			return AmbientCueSource.IdleChat;
-		}
-		return null;
+		return idleEnabled ? AmbientCueSource.IdleChat : null;
 	}
 
 	/// <summary>这个来源现在能不能用（开关 + 权重 + 已实现）。</summary>

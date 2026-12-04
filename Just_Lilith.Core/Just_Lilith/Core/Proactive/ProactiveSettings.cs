@@ -11,6 +11,13 @@ public enum AmbientCueSource
 	Screen
 }
 
+public enum ProactiveSourcePolicy
+{
+	Auto,
+	PreferScreen,
+	ScreenOnly
+}
+
 public sealed record ProactiveSources
 {
 	[JsonPropertyName("idleChat")]
@@ -48,7 +55,7 @@ public sealed record ProactiveWeights
 
 	/// <summary>
 	/// 窥屏权重。语义是「权重 / 1000 就是这一轮窥屏的概率」：
-	/// 300 ≈ 30%、1000 = 每轮都窥屏（仍受最小间隔与每天上限约束）。
+	/// 只在自动模式且视觉可用时参与来源选择。
 	/// </summary>
 	[JsonPropertyName("screen")]
 	public int Screen { get; init; } = 300;
@@ -133,9 +140,28 @@ public sealed record ProactiveSettings
 	[JsonPropertyName("testMode")]
 	public ProactiveTestMode TestMode { get; init; } = new ProactiveTestMode();
 
+	[JsonPropertyName("sourcePolicy")]
+	public ProactiveSourcePolicy? SourcePolicy { get; init; }
+
+	[JsonIgnore]
+	public ProactiveSourcePolicy EffectiveSourcePolicy => SourcePolicy ??
+		(Weights.Screen >= 1000 ? ProactiveSourcePolicy.PreferScreen : ProactiveSourcePolicy.Auto);
+
+	[JsonPropertyName("fallbackToIdle")]
+	public bool FallbackToIdle { get; init; }
+
+	[JsonPropertyName("screenWaitMaxSeconds")]
+	public int ScreenWaitMaxSeconds { get; init; } = 300;
+
+	[JsonPropertyName("visionTimeoutSeconds")]
+	public int VisionTimeoutSeconds { get; init; } = 45;
+
+	[JsonPropertyName("peekActivityMaxPerDay")]
+	public int PeekActivityMaxPerDay { get; init; } = 10;
+
 	/// <summary>
 	/// 窥屏用的视觉模型：填三套配置里的 <c>profile-id</c>（如 profile-1）。
-	/// 留空 = 未配置视觉模型，抽中"屏幕"由头时按 2.5 降级成普通话题。
+	/// 留空表示视觉模型不可用。
 	/// </summary>
 	[JsonPropertyName("visionProfileId")]
 	public string VisionProfileId { get; init; } = "";
@@ -178,6 +204,10 @@ public sealed record ProactiveSettings
 			StageExpireSeconds = Clamp(StageExpireSeconds, 5, 3600, 180),
 			StageLimit = Clamp(StageLimit, 1, 32, 8),
 			Sources = sources,
+			SourcePolicy = SourcePolicy is { } policy && Enum.IsDefined(typeof(ProactiveSourcePolicy), policy) ? policy : null,
+			ScreenWaitMaxSeconds = Clamp(ScreenWaitMaxSeconds, 10, 3600, 300),
+			VisionTimeoutSeconds = Clamp(VisionTimeoutSeconds, 10, 120, 45),
+			PeekActivityMaxPerDay = ClampAllowZero(PeekActivityMaxPerDay, 0, 500),
 			Weights = weights with
 			{
 				// 权重和加减成里 0 是"关掉/不加成"的合法值，不能当成缺省回落成默认值。

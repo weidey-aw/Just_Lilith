@@ -3200,6 +3200,9 @@ public sealed class LlmConfigurationView : MonoBehaviour
 		RunUiCallback("OpenWorldBook", OpenWorldBookFromLilith);
 	}
 
+	[HideFromIl2Cpp]
+	internal string ModPeekStatus() => _proactive?.PeekStatus ?? "主动对话服务未就绪";
+
 	/// <summary>「现在试一次窥屏」：直接问主动对话服务能不能截，返回空串表示已发起。</summary>
 	[HideFromIl2Cpp]
 	internal string ModTestPeek()

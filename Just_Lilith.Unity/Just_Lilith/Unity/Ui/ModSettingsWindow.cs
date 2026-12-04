@@ -121,6 +121,13 @@ internal sealed class ModSettingsWindow
 
 	// 窥屏
 	private Text _peekToggleText;
+	private Text _peekPolicyText;
+	private Text _peekWeightLabel;
+	private Text _peekWeightHint;
+	private Text _peekStatusText;
+	private Text _peekPolicyHint;
+	private ProactiveSourcePolicy _selectedSourcePolicy;
+	private bool _sourcePolicyEdited;
 
 	private InputField _weightInput;
 
@@ -637,25 +644,63 @@ internal sealed class ModSettingsWindow
 		CreateText(group, "PeekHeader", "窥屏", 15, TextAnchor.MiddleLeft, new Vector2(0f, -4f), new Vector2(400f, 24f), FontStyle.Bold, Color.white);
 		CreateText(group, "PeekToggleLabel", "开关", 14, TextAnchor.MiddleLeft, new Vector2(0f, -44f), new Vector2(140f, 30f), FontStyle.Normal, Color.white);
 		_peekToggleText = CreateButton(group, "PeekToggle", "已关闭", new Vector2(150f, -44f), new Vector2(160f, 30f), TogglePeek).GetComponentInChildren<Text>();
-		CreateText(group, "WeightLabel", "权重", 14, TextAnchor.MiddleLeft, new Vector2(0f, -86f), new Vector2(140f, 30f), FontStyle.Normal, Color.white);
-		_weightInput = CreateInput(group, "WeightInput", "300", new Vector2(150f, -86f), new Vector2(90f, 30f), 4);
-		CreateText(group, "WeightHint", "0–1000 = 这一轮窥屏的概率（1000 = 每轮都窥屏）", 12, TextAnchor.MiddleLeft, new Vector2(252f, -86f), new Vector2(500f, 30f), FontStyle.Normal, Muted);
-		CreateText(group, "VisionLabel", "视觉模型", 14, TextAnchor.MiddleLeft, new Vector2(0f, -128f), new Vector2(140f, 30f), FontStyle.Normal, Color.white);
-		Button visionButton = CreateButton(group, "VisionChoice", "未配置", new Vector2(150f, -128f), new Vector2(280f, 32f), CycleVisionProfile);
-		_visionText = visionButton.GetComponentInChildren<Text>();
-		CreateText(group, "VisionHint", "点击切换 API 配置里的 profile", 12, TextAnchor.MiddleLeft, new Vector2(440f, -128f), new Vector2(320f, 30f), FontStyle.Normal, Muted);
-		CreateText(group, "PeekIntervalLabel", "最小间隔（秒）", 14, TextAnchor.MiddleLeft, new Vector2(0f, -170f), new Vector2(140f, 30f), FontStyle.Normal, Color.white);
-		_peekIntervalInput = CreateInput(group, "PeekIntervalInput", "300", new Vector2(150f, -170f), new Vector2(110f, 30f), 6);
-		CreateText(group, "PeekIntervalHint", "两次窥屏至少隔多久，0 = 不限制", 12, TextAnchor.MiddleLeft, new Vector2(272f, -170f), new Vector2(480f, 30f), FontStyle.Normal, Muted);
-		CreateText(group, "PeekDailyLabel", "每天上限", 14, TextAnchor.MiddleLeft, new Vector2(0f, -212f), new Vector2(140f, 30f), FontStyle.Normal, Color.white);
-		_peekDailyInput = CreateInput(group, "PeekDailyInput", "20", new Vector2(150f, -212f), new Vector2(90f, 30f), 4);
-		CreateText(group, "PeekDailyHint", "每天最多几次，0 = 不限制", 12, TextAnchor.MiddleLeft, new Vector2(252f, -212f), new Vector2(480f, 30f), FontStyle.Normal, Muted);
-		CreateButton(group, "SavePeek", "保存窥屏设置", new Vector2(0f, -256f), new Vector2(180f, 34f), SavePeek);
-		CreateButton(group, "TestPeekNow", "现在试一次窥屏", new Vector2(200f, -256f), new Vector2(180f, 34f), TestPeekNow);
-		// T6：把耦合关系写在页面上，别再让人以为“单开窥屏”能生效。
-		Text coupling = CreateText(group, "PeekCoupling", "窥屏依附于主动对话开关：主动对话关着的时候，窥屏也不会触发。", 12, TextAnchor.UpperLeft, new Vector2(0f, -304f), new Vector2(ContentWidth, 44f), FontStyle.Normal, Warning);
-		coupling.horizontalOverflow = HorizontalWrapMode.Wrap;
-		coupling.verticalOverflow = VerticalWrapMode.Overflow;
+		CreateText(group, "PolicyLabel", "开口来源", 14, TextAnchor.MiddleLeft, new Vector2(0f, -86f), new Vector2(140f, 30f), FontStyle.Normal, Color.white);
+		_peekPolicyText = CreateButton(group, "Policy", "自动", new Vector2(150f, -86f), new Vector2(160f, 30f), CycleSourcePolicy).GetComponentInChildren<Text>();
+		_peekPolicyHint = CreateText(group, "PolicyHint", "", 12, TextAnchor.MiddleLeft, new Vector2(320f, -86f), new Vector2(432f, 35f), FontStyle.Normal, Muted);
+		_peekWeightLabel = CreateText(group, "WeightLabel", "窥屏概率权重", 14, TextAnchor.MiddleLeft, new Vector2(0f, -128f), new Vector2(140f, 30f), FontStyle.Normal, Color.white);
+		_weightInput = CreateInput(group, "WeightInput", "300", new Vector2(150f, -128f), new Vector2(90f, 30f), 4);
+		_peekWeightHint = CreateText(group, "WeightHint", "两种来源均可用时，权重 300 表示约 30% 选窥屏。开口频率由兴趣和额度决定。", 12, TextAnchor.MiddleLeft, new Vector2(252f, -128f), new Vector2(500f, 30f), FontStyle.Normal, Muted);
+		CreateText(group, "VisionLabel", "视觉模型", 14, TextAnchor.MiddleLeft, new Vector2(0f, -170f), new Vector2(140f, 30f), FontStyle.Normal, Color.white);
+		_visionText = CreateButton(group, "VisionChoice", "未配置", new Vector2(150f, -170f), new Vector2(280f, 32f), CycleVisionProfile).GetComponentInChildren<Text>();
+		CreateText(group, "VisionHint", "从已保存的 API 配置中选择", 12, TextAnchor.MiddleLeft, new Vector2(440f, -170f), new Vector2(312f, 30f), FontStyle.Normal, Muted);
+		CreateText(group, "PeekIntervalLabel", "最小间隔（秒）", 14, TextAnchor.MiddleLeft, new Vector2(0f, -212f), new Vector2(140f, 30f), FontStyle.Normal, Color.white);
+		_peekIntervalInput = CreateInput(group, "PeekIntervalInput", "300", new Vector2(150f, -212f), new Vector2(110f, 30f), 6);
+		CreateText(group, "PeekIntervalHint", "适用于自动选来源的窥屏，0 = 不限制", 12, TextAnchor.MiddleLeft, new Vector2(272f, -212f), new Vector2(480f, 30f), FontStyle.Normal, Muted);
+		CreateText(group, "PeekDailyLabel", "每天上限", 14, TextAnchor.MiddleLeft, new Vector2(0f, -254f), new Vector2(140f, 30f), FontStyle.Normal, Color.white);
+		_peekDailyInput = CreateInput(group, "PeekDailyInput", "20", new Vector2(150f, -254f), new Vector2(90f, 30f), 4);
+		CreateText(group, "PeekDailyHint", "本地零点重置。活动和手动窥屏各自计数。", 12, TextAnchor.MiddleLeft, new Vector2(252f, -254f), new Vector2(480f, 30f), FontStyle.Normal, Muted);
+		CreateButton(group, "SavePeek", "保存窥屏设置", new Vector2(0f, -298f), new Vector2(180f, 34f), SavePeek);
+		CreateButton(group, "TestPeekNow", "现在试一次窥屏", new Vector2(200f, -298f), new Vector2(180f, 34f), TestPeekNow);
+		CreateText(group, "PeekCoupling", "窥屏需要开启主动对话。手动试用两次至少相隔 10 秒。", 12, TextAnchor.UpperLeft, new Vector2(0f, -342f), new Vector2(ContentWidth, 24f), FontStyle.Normal, Muted);
+		_peekStatusText = CreateText(group, "PeekStatus", "", 13, TextAnchor.UpperLeft, new Vector2(0f, -378f), new Vector2(ContentWidth, 84f), FontStyle.Normal, Color.white);
+		_peekStatusText.horizontalOverflow = HorizontalWrapMode.Wrap;
+	}
+
+	private void CycleSourcePolicy()
+	{
+		_selectedSourcePolicy = _selectedSourcePolicy switch
+		{
+			ProactiveSourcePolicy.Auto => ProactiveSourcePolicy.PreferScreen,
+			ProactiveSourcePolicy.PreferScreen => ProactiveSourcePolicy.ScreenOnly,
+			_ => ProactiveSourcePolicy.Auto
+		};
+		_sourcePolicyEdited = true;
+		RefreshPeekPolicy();
+	}
+
+	private static string PeekPolicyLabel(ProactiveSourcePolicy policy) => policy switch
+	{
+		ProactiveSourcePolicy.PreferScreen => "窥屏优先",
+		ProactiveSourcePolicy.ScreenOnly => "仅窥屏",
+		_ => "自动"
+	};
+
+	private void RefreshPeekPolicy()
+	{
+		if (_peekPolicyText == null) return;
+		bool automatic = _selectedSourcePolicy == ProactiveSourcePolicy.Auto;
+		_peekPolicyText.text = PeekPolicyLabel(_selectedSourcePolicy) + (_sourcePolicyEdited ? " *" : "");
+		_peekPolicyHint.text = _selectedSourcePolicy switch
+		{
+			ProactiveSourcePolicy.ScreenOnly => "只用画面开口，等到视觉可用。",
+			ProactiveSourcePolicy.PreferScreen when _settings.FallbackToIdle => $"等待 {_settings.ScreenWaitMaxSeconds} 秒后允许闲聊。",
+			ProactiveSourcePolicy.PreferScreen when !_sourcePolicyEdited && _settings.SourcePolicy == null => "旧配置权重 1000 已按窥屏优先读取，视觉不可用时等待。",
+			ProactiveSourcePolicy.PreferScreen => "视觉不可用时等待。可在配置文件中开启超时闲聊。",
+			_ => "从当前可用的窥屏和闲聊中选择。"
+		};
+		_peekWeightLabel.gameObject.SetActive(automatic);
+		_weightInput.gameObject.SetActive(automatic);
+		_peekWeightHint.gameObject.SetActive(automatic);
 	}
 
 	private void BuildBottomBar(Transform parent)
@@ -778,6 +823,8 @@ internal sealed class ModSettingsWindow
 	private void LoadSettings()
 	{
 		_settings = ProactiveSettingsStore.LoadOrCreate(_settingsPath, out string diagnostic);
+		_selectedSourcePolicy = _settings.EffectiveSourcePolicy;
+		_sourcePolicyEdited = false;
 		if (!string.IsNullOrEmpty(diagnostic))
 		{
 			Log("state=settings_read_degraded; reason=" + diagnostic);
@@ -827,6 +874,7 @@ internal sealed class ModSettingsWindow
 		{
 			_peekToggleText.text = (_settings.Sources.Screen ? "已开启" : "已关闭");
 		}
+		RefreshPeekPolicy();
 		RefreshVision();
 		RefreshIncrementEcho();
 		RefreshFooter();
@@ -837,6 +885,11 @@ internal sealed class ModSettingsWindow
 	/// <summary>每帧热刷新那几块「外部状态」：TTS / 热键 / 旧注入提示。</summary>
 	private void RefreshLiveWidgets()
 	{
+		if (_activeGroup == 6 && _peekStatusText != null)
+		{
+			string peekStatus = _owner.ModPeekStatus();
+			if (_peekStatusText.text != peekStatus) _peekStatusText.text = peekStatus;
+		}
 		RefreshSpeech();
 		RefreshHotkey();
 		RefreshNavHint();
@@ -950,10 +1003,10 @@ internal sealed class ModSettingsWindow
 		builder.Append(" · 每条最多 ").Append(_settings.MaxPerUserMessage.ToString(CultureInfo.InvariantCulture)).Append(" 次");
 		builder.Append(" · 期望间隔 ").Append(_settings.TargetIntervalSeconds.ToString(CultureInfo.InvariantCulture)).Append(" 秒");
 		builder.Append("　｜　窥屏：").Append(_settings.Sources.Screen ? "已开启" : "已关闭");
-		builder.Append(" · 权重 ").Append(_settings.Weights.Screen.ToString(CultureInfo.InvariantCulture));
+		builder.Append(" · ").Append(PeekPolicyLabel(_settings.EffectiveSourcePolicy));
 		if (string.IsNullOrWhiteSpace(_settings.VisionProfileId))
 		{
-			builder.Append(_settings.Sources.Screen ? " · 视觉模型未配置：抽中「屏幕」会降级成普通话题" : " · 视觉模型未配置");
+			builder.Append(" · 视觉模型未配置");
 		}
 		else
 		{
@@ -1370,14 +1423,14 @@ internal sealed class ModSettingsWindow
 		}
 	}
 
-	/// <summary>「现在试一次窥屏」：绕过权重与兴趣，但不绕过视觉配置和硬上限。</summary>
+	/// <summary>「现在试一次窥屏」使用独立的冷却时间。</summary>
 	private void TestPeekNow()
 	{
 		try
 		{
 			string result = _owner.ModTestPeek();
 			bool failed = !string.IsNullOrEmpty(result);
-			ReportEdit(failed ? result : "已发起一次窥屏（识图几秒钟，之后她会就着画面说一句）", isError: failed);
+			ReportEdit(failed ? result : "已发起一次窥屏，进度见窥屏页", isError: failed);
 		}
 		catch (Exception error)
 		{
@@ -1453,7 +1506,8 @@ internal sealed class ModSettingsWindow
 	{
 		try
 		{
-			if (!TryReadInt(_weightInput, "窥屏权重", 0, 1000, out int weight))
+			int weight = _settings.Weights.Screen;
+			if (_selectedSourcePolicy == ProactiveSourcePolicy.Auto && !TryReadInt(_weightInput, "窥屏权重", 0, 1000, out weight))
 			{
 				return;
 			}
@@ -1471,6 +1525,7 @@ internal sealed class ModSettingsWindow
 				{
 					Screen = weight
 				},
+				SourcePolicy = _selectedSourcePolicy,
 				PeekMinIntervalSeconds = interval,
 				PeekMaxPerDay = daily
 			};
@@ -1539,6 +1594,8 @@ internal sealed class ModSettingsWindow
 			return;
 		}
 		_settings = ProactiveSettingsStore.LoadOrCreate(_settingsPath, out string diagnostic);
+		_selectedSourcePolicy = _settings.EffectiveSourcePolicy;
+		_sourcePolicyEdited = false;
 		if (!string.IsNullOrEmpty(diagnostic))
 		{
 			Log("state=settings_read_degraded; reason=" + diagnostic);

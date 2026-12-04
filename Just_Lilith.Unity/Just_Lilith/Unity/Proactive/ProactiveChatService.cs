@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Threading;
+using System.Threading.Tasks;
 using BepInEx.Logging;
+using Just_Lilith.Core.Llm;
 using Just_Lilith.Core.Proactive;
 using Just_Lilith.Unity.Game;
 using Just_Lilith.Unity.Speech;
@@ -13,14 +15,7 @@ using UnityEngine;
 namespace Just_Lilith.Unity.Proactive;
 
 /// <summary>
-/// 主动对话 P0：固定周期检查"现在能不能自己开口"，能就攒由头、掷骰、投出去。
-///
-/// 关键约束：
-/// - 单生成锁：投放前先看 <see cref="LlmConfigurationController.IsGenerating"/>，
-///   锁被占用就本轮放弃（不排队、不消耗兴趣）；
-/// - 由头只是本次请求的一条 System 消息，不落历史、不展示、不统计；
-/// - 闸门不过就入暂存队列（带过期时间），过期只记日志、不补说；
-/// - 用户一说话：兴趣、次数、测试钩子、暂存全部清零。
+/// 主线程调度主动对话与窥屏。视觉请求在后台执行，结果由主线程按尝试编号处理。
 /// </summary>
 internal sealed class ProactiveChatService : IDisposable
 {
@@ -58,6 +53,8 @@ internal sealed class ProactiveChatService : IDisposable
 	private DateTime _settingsStamp = DateTime.MinValue;
 
 	private double _nextTickAt;
+	private double _nextTestTickAt;
+	private long _userMessageVersion;
 
 	private double _lastUserMessageAt;
 
@@ -74,55 +71,37 @@ internal sealed class ProactiveChatService : IDisposable
 
 	private bool _disposed;
 
-	private const string TestSourceTag = "idleChat(test)";
+	private enum PeekChannel { Scheduled, Activity, Manual }
 
-	/// <summary>窥屏转述进行中：期间不再开第二次截屏，也挡掉其它投放。</summary>
-	private bool _peeking;
+	private sealed record PeekAttempt(long Id, PeekChannel Channel, ActivityCategory Activity,
+		bool Test, bool UsesQuota, DateTimeOffset CapturedAt, double Deadline, LlmProfileSettings Profile,
+		CancellationTokenSource Cancellation, Task<(string? Description, string? Error)> Task);
 
-	private DateTimeOffset _lastPeekAtUtc = DateTimeOffset.MinValue;
-
-	/// <summary>上一轮窥屏是从什么时候开始的（看门狗用，超时就强制复位）。</summary>
-	private double _peekStartedAt;
-
-	/// <summary>上一次窥屏失败的时间：失败不占用「最小间隔」，但要有个短退避，别死循环刷视觉接口。</summary>
-	private DateTimeOffset _lastPeekFailureAtUtc = DateTimeOffset.MinValue;
-
+	private PeekAttempt? _peek;
+	private long _nextPeekId;
+	private LlmProfileSettings? _failedProfile;
+	private string? _visionConfigurationError;
 	private int _peekFailureCount;
-
-	private const double PeekFailureBackoffSeconds = 30.0;
-
-	private const double PeekWatchdogSeconds = 30.0;
-
-	private DateTimeOffset _peekDayUtc = DateTimeOffset.MinValue;
-
-	private int _peekCountToday;
-
+	private DateTimeOffset _retryVisionAt;
+	private DateTimeOffset _lastScheduledPeek;
+	private DateTimeOffset _nextManualPeek;
+	private DateTime _peekDay;
+	private int _scheduledPeeksToday;
+	private int _activityPeeksToday;
+	private DateTimeOffset? _preferWaitStarted;
+	private string _peekAvailability = "等待下一次自动检查";
+	private string _lastPeekResult = "暂无窥屏记录";
 	private bool _privacyNoticeLogged;
 
 	private IReadOnlyList<SceneMemoryEntry> _sceneMemory = Array.Empty<SceneMemoryEntry>();
-
 	private string _sceneMemoryPath = "";
 
-	private const int ScreenPeekTimeoutSeconds = 20;
-
-	/// <summary>活动要持续这么久才算「用户真的在干这件事」（抖一下不算）。</summary>
-	private static readonly TimeSpan ActivityConfirmWindow = TimeSpan.FromSeconds(10.0);
-
-	/// <summary>确认之后再过这么久才截图，避免刚切过去就拍。</summary>
-	private const double ActivityPeekDelaySeconds = 20.0;
-
-	/// <summary>同一活动（或换回来）在这段时间内只触发一次窥屏。</summary>
-	private const double ActivityPeekCooldownSeconds = 1800.0;
-
-	private ActivityCategory _lastActivity = ActivityCategory.None;
-
-	private DateTimeOffset _activitySinceUtc = DateTimeOffset.MinValue;
-
+	private static readonly TimeSpan ActivityConfirmWindow = TimeSpan.FromSeconds(10);
+	private static readonly TimeSpan ActivityPeekCooldown = TimeSpan.FromMinutes(30);
+	private readonly Dictionary<ActivityCategory, DateTimeOffset> _lastActivityPeeks = new();
+	private ActivityCategory _lastActivity;
+	private DateTimeOffset _activitySinceUtc;
 	private double _activityPeekDueAt;
-
-	private ActivityCategory _activityPeekCategory = ActivityCategory.None;
-
-	private DateTimeOffset _lastActivityPeekUtc = DateTimeOffset.MinValue;
 
 	public ProactiveChatService(LlmConfigurationController controller, LlmConfigurationView view, LlmGameBridge bridge, MainThreadSpeechController? speech, string settingsPath, ManualLogSource log)
 	{
@@ -152,8 +131,8 @@ internal sealed class ProactiveChatService : IDisposable
 		_promptsStamp = ReadPromptsStamp();
 		_staged = new StagedCueQueue(_settings.StageLimit);
 		_settingsStamp = ReadStamp();
-		_lastUserMessageAt = Time.unscaledTime;
-		_nextTickAt = Time.unscaledTime;
+		_lastUserMessageAt = Time.unscaledTimeAsDouble;
+		_nextTickAt = Time.unscaledTimeAsDouble;
 		if (diagnostic != null)
 		{
 			Log("module=Proactive; state=settings_fallback; reason=" + diagnostic + "; path_preserved=true");
@@ -190,21 +169,22 @@ internal sealed class ProactiveChatService : IDisposable
 		}
 		try
 		{
-			double now = Time.unscaledTime;
+			double now = Time.unscaledTimeAsDouble;
 			ReloadSettingsIfChanged();
 			ReloadPromptsIfChanged();
-			ResetStuckPeekIfNeeded(now);
+			UpdatePeek(now);
 			ProactiveSettings settings = _settings;
 			if (!settings.Enabled)
 			{
 				return;
 			}
-			if (settings.TestMode.Enabled && !_testDelivered && !_generating && !_peeking)
+			if (settings.TestMode.Enabled && !_testDelivered && !_generating && _peek == null)
 			{
 				double due = _lastUserMessageAt + Math.Max(5, settings.TestMode.ForceAfterSeconds);
-				if (now >= due)
+				if (now >= due && now >= _nextTestTickAt)
 				{
-					_testDelivered = true;
+					_nextTestTickAt = now + settings.CheckPeriodSeconds;
+					_nextTickAt = _nextTestTickAt;
 					Tick(now, forced: true);
 					return;
 				}
@@ -229,98 +209,90 @@ internal sealed class ProactiveChatService : IDisposable
 		{
 			return;
 		}
+		_userMessageVersion++;
 		_interest = 0.0;
 		_count = 0;
 		_testDelivered = false;
-		_lastUserMessageAt = Time.unscaledTime;
+		_lastUserMessageAt = Time.unscaledTimeAsDouble;
 		_nextTickAt = _lastUserMessageAt;
+		_nextTestTickAt = _lastUserMessageAt;
 		_staged.Clear();
+		_preferWaitStarted = null;
+		CancelPeek("user_message");
 		LogEvent("reset", "-", reason: "user_message");
 	}
 
 	private void Tick(double now, bool forced)
 	{
+		if (_peek != null)
+		{
+			return;
+		}
 		ProactiveSettings settings = _settings;
-		if (!settings.Enabled)
-		{
-			return;
-		}
-		if (_peeking)
-		{
-			// 上一轮的转述还没回来：这一拍跳过，别叠第二次截屏。
-			return;
-		}
-		DateTimeOffset nowUtc = DateTimeOffset.UtcNow;
-		int expired = _staged.Prune(nowUtc, delegate(AmbientCue cue)
-		{
-			LogEvent("expired", cue.SourceTag, interest: _interest, count: _count, cap: settings.MaxPerUserMessage, reason: "stage_timeout");
-		});
+		DateTimeOffset utc = DateTimeOffset.UtcNow;
+		RollPeekDay(utc);
+		_staged.Prune(utc, cue => LogEvent("expired", cue.SourceTag, reason: "stage_timeout"));
 		RelaxCapAfterLongSilence(settings, now);
 		ProactiveContextProbe.ProbeResult probe = _probe.Probe();
-		int bonus = ProactiveContextProbe.ComputeStateBonus(settings.UserState, probe.IdleMilliseconds, probe.IsGaming, probe.IsBrowsing);
+		UpdateActivity(probe.Activity, utc, now);
 		string gate = EvaluateGate(probe);
-		LogEvent("tick", forced ? TestSourceTag : "-", interest: _interest, count: _count, cap: settings.MaxPerUserMessage, reason: (gate.Length == 0) ? "ok" : gate, extra: "; idle_s=" + (IdleSeconds(probe)?.ToString(CultureInfo.InvariantCulture) ?? "unknown") + "; bonus=" + bonus + "; staged=" + _staged.Count + "; expired=" + expired + "; character=" + (string.IsNullOrEmpty(probe.CharacterState) ? "-" : probe.CharacterState) + "; story=" + (probe.StoryPerforming ? "1" : "0") + "; activity=" + probe.Activity.ToString().ToLowerInvariant());
-
-		// 换活动 → 延迟一次性窥屏：跟主动对话的掷骰完全独立（不看权重、不看兴趣、不占额度）。
-		if (UpdateActivityPeek(settings, probe, nowUtc, now, gate))
+		LlmProfileSettings? vision = _controller.GetVisionProfile(settings.VisionProfileId);
+		string denial = PeekDenial(settings, vision, PeekChannel.Scheduled, utc);
+		_peekAvailability = denial.Length != 0 ? DescribePeekDenial(denial) :
+			(gate.Length == 0 ? "自动窥屏可用" : "等待：" + DescribePeekDenial(gate));
+		if (gate.Length != 0)
 		{
+			LogEvent("waiting", "-", reason: gate);
+			return;
+		}
+		if (_staged.TryTake(utc, out AmbientCue? staged) && staged != null)
+		{
+			Deliver(staged, settings, test: false, staged: true, usesQuota: false);
 			return;
 		}
 
-		if (gate.Length > 0)
+		AmbientCueSource? source = ChooseSource(settings, denial, utc);
+		int bonus = ProactiveContextProbe.ComputeStateBonus(settings.UserState, probe.IdleMilliseconds, probe.IsGaming, probe.IsBrowsing);
+		if (source.HasValue && (forced || TryDecide(settings, bonus)))
 		{
-			// 投不出去：本轮该开口就先攒着，不该开口就什么都不做。
-			if (_staged.Count > 0)
+			_testDelivered |= forced;
+			if (source == AmbientCueSource.Screen)
 			{
-				return;
+				BeginPeek(PeekChannel.Scheduled, vision!, probe.Activity, utc, forced, usesQuota: !forced);
 			}
-			if (forced)
+			else if (BuildIdleCue(settings, probe, utc) is { } idle)
 			{
-				StageCue(settings, probe, nowUtc, gate);
-				return;
-			}
-			if (TryDecide(settings, bonus, forced: false))
-			{
-				StageCue(settings, probe, nowUtc, gate);
+				Deliver(idle, settings, forced, staged: false, usesQuota: !forced);
 			}
 			return;
 		}
-
-		// 闸门通过：先投攒下的，再考虑本 tick 该不该开新口。
-		AmbientCue? staged;
-		if (_staged.TryTake(nowUtc, out staged) && staged != null)
+		if (!forced)
 		{
-			Deliver(staged, settings, test: false, staged: true);
-			return;
-		}
-		if (forced)
-		{
-			CueAndDeliver(settings, probe, nowUtc, test: true);
-			return;
-		}
-		if (TryDecide(settings, bonus, forced: false))
-		{
-			CueAndDeliver(settings, probe, nowUtc, test: false);
+			TryActivityPeek(settings, vision, probe.Activity, utc, now);
 		}
 	}
 
-	/// <summary>窥屏卡住时强制复位：转述请求万一不回调，_peeking 会一直是 true，把整条链路堵死。</summary>
-	private void ResetStuckPeekIfNeeded(double now)
+	private AmbientCueSource? ChooseSource(ProactiveSettings settings, string denial, DateTimeOffset now)
 	{
-		if (!_peeking || _peekStartedAt <= 0.0)
+		if (settings.EffectiveSourcePolicy == ProactiveSourcePolicy.Auto)
 		{
-			return;
+			return _generator.PickAutomaticSource(settings, denial.Length == 0);
 		}
-		if (now - _peekStartedAt < PeekWatchdogSeconds)
+		if (denial.Length == 0)
 		{
-			return;
+			_preferWaitStarted = null;
+			return AmbientCueSource.Screen;
 		}
-		_peeking = false;
-		_peekStartedAt = 0.0;
-		_lastPeekFailureAtUtc = DateTimeOffset.UtcNow;
-		_peekFailureCount++;
-		EndThinkingSafe();
-		Log("module=Proactive; event=peek_watchdog_reset; waited_s=" + (int)(now - _peekStartedAt) + "; failures=" + _peekFailureCount);
+		if (settings.EffectiveSourcePolicy == ProactiveSourcePolicy.PreferScreen && settings.FallbackToIdle)
+		{
+			_preferWaitStarted ??= now;
+			if (now - _preferWaitStarted.Value >= TimeSpan.FromSeconds(settings.ScreenWaitMaxSeconds) &&
+				ProactiveGenerator.IsUsable(settings, AmbientCueSource.IdleChat))
+			{
+				return AmbientCueSource.IdleChat;
+			}
+		}
+		return null;
 	}
 
 	/// <summary>
@@ -348,155 +320,51 @@ internal sealed class ProactiveChatService : IDisposable
 		LogEvent("cap_relaxed", "-", interest: _interest, count: 0, cap: settings.MaxPerUserMessage, reason: "idle_s=" + (int)idle + "; relax_after_s=" + (int)relaxAfter);
 	}
 
-	/// <summary>
-	/// 用户换了活动（打游戏 / 看视频 / 上网 / 写代码）→ 确认 10s 后，再过 20s 固定窥一次屏。
-	/// 与主动对话的掷骰完全独立：不看权重、不看兴趣、不占 <c>maxPerUserMessage</c> 额度，
-	/// 只受「窥屏开关 + 视觉配置 + 最小间隔 + 每天上限」约束；同一次活动 30 分钟内只触发一次。
-	/// </summary>
-	/// <returns>true = 这一拍已经发起窥屏，后续掷骰跳过。</returns>
-	private bool UpdateActivityPeek(ProactiveSettings settings, ProactiveContextProbe.ProbeResult probe, DateTimeOffset nowUtc, double now, string gate)
+	private void UpdateActivity(ActivityCategory activity, DateTimeOffset utc, double now)
 	{
-		ActivityCategory category = probe.Activity;
-		if (category != _lastActivity)
+		if (activity != _lastActivity)
 		{
-			_lastActivity = category;
-			_activitySinceUtc = nowUtc;
-			_activityPeekDueAt = 0.0;
-			_activityPeekCategory = ActivityCategory.None;
-			if (category != ActivityCategory.None)
-			{
-				LogEvent("activity_changed", category.ToString().ToLowerInvariant(), extra: "; proc=" + (string.IsNullOrEmpty(probe.ForegroundProcess) ? "-" : probe.ForegroundProcess));
-			}
+			_lastActivity = activity;
+			_activitySinceUtc = utc;
+			_activityPeekDueAt = 0;
 		}
-		if (category == ActivityCategory.None || nowUtc - _activitySinceUtc < ActivityConfirmWindow)
+		if (activity != ActivityCategory.None && _activityPeekDueAt == 0 && utc - _activitySinceUtc >= ActivityConfirmWindow)
 		{
-			return false;
+			_activityPeekDueAt = now + 20;
 		}
-		if (_lastActivityPeekUtc != DateTimeOffset.MinValue && (nowUtc - _lastActivityPeekUtc).TotalSeconds < ActivityPeekCooldownSeconds)
-		{
-			return false;
-		}
-		if (_activityPeekDueAt <= 0.0)
-		{
-			_activityPeekDueAt = now + ActivityPeekDelaySeconds;
-			_activityPeekCategory = category;
-			LogEvent("activity_peek_scheduled", category.ToString().ToLowerInvariant(), extra: "; delay_s=" + (int)ActivityPeekDelaySeconds);
-			return false;
-		}
-		if (_activityPeekCategory != category)
-		{
-			// 中途换了活动：重新计时，别拿旧活动的截图凑数。
-			_activityPeekCategory = category;
-			_activityPeekDueAt = now + ActivityPeekDelaySeconds;
-			return false;
-		}
-		if (now < _activityPeekDueAt)
-		{
-			return false;
-		}
-		if (!settings.Sources.Screen)
-		{
-			_activityPeekDueAt = 0.0;
-			LogEvent("skipped", "screen", reason: "activity_peek_screen_off");
-			return false;
-		}
-		if (gate.Length > 0)
-		{
-			// 闸门不过（她在睡觉/正在生成/输入框有焦点…）：下一拍再试。
-			return false;
-		}
-		if (!CanPeek(settings, out string reason))
-		{
-			_activityPeekDueAt = 0.0;
-			LogEvent("skipped", "screen", reason: "activity_peek_unavailable:" + reason);
-			return false;
-		}
-		_activityPeekDueAt = 0.0;
-		_lastActivityPeekUtc = nowUtc;
-		LogEvent("activity_peek", category.ToString().ToLowerInvariant(), extra: "; proc=" + (string.IsNullOrEmpty(probe.ForegroundProcess) ? "-" : probe.ForegroundProcess));
-		BeginPeek(settings, probe, nowUtc, test: false);
-		return true;
 	}
 
-	/// <summary>兴趣累积 + 掷骰。返回 true 表示这一轮该开口（已消费兴趣并 count++）。</summary>
-	private bool TryDecide(ProactiveSettings settings, int bonus, bool forced)
+	private void TryActivityPeek(ProactiveSettings settings, LlmProfileSettings? vision, ActivityCategory activity, DateTimeOffset utc, double now)
 	{
-		if (forced)
+		if (activity == ActivityCategory.None || _activityPeekDueAt <= 0 || now < _activityPeekDueAt ||
+			(_lastActivityPeeks.TryGetValue(activity, out var last) && utc - last < ActivityPeekCooldown) ||
+			PeekDenial(settings, vision, PeekChannel.Activity, utc).Length != 0)
 		{
-			return true;
+			return;
 		}
+		BeginPeek(PeekChannel.Activity, vision!, activity, utc, test: false, usesQuota: false);
+	}
+
+	// 命中只预留当前机会。暂存成功或模型回复发布后再消耗兴趣和次数。
+	private bool TryDecide(ProactiveSettings settings, int bonus)
+	{
 		if (_count >= settings.MaxPerUserMessage)
 		{
-			LogEvent("roll", "-", interest: _interest, count: _count, cap: settings.MaxPerUserMessage, chance: 0.0, reason: "cap_reached");
 			return false;
 		}
 		double lower = InterestModel.SolveIncrement(settings.TargetIntervalSeconds, settings.MaxPerUserMessage, settings.CheckPeriodSeconds);
 		_interest = InterestModel.ClampInterest(_interest + InterestModel.NextIncrement(_random, lower));
-		if (!(_interest > InterestModel.RollThreshold))
-		{
-			LogEvent("roll", "-", interest: _interest, count: _count, cap: settings.MaxPerUserMessage, chance: 0.0, reason: "below_threshold");
-			return false;
-		}
 		double chance = InterestModel.RollChance(_interest, bonus, settings.MaxPerUserMessage, _count, settings.DecayProbability);
-		bool hit = chance > 0.0 && _random.NextDouble() < chance;
-		LogEvent("roll", "-", interest: _interest, count: _count, cap: settings.MaxPerUserMessage, chance: chance, reason: hit ? "hit" : "miss");
-		if (!hit)
-		{
-			return false;
-		}
-		// 生成由头即：兴趣清零、count++（没生成由头就不消耗）。
-		_interest = 0.0;
+		bool hit = _interest > InterestModel.RollThreshold && chance > 0 && _random.NextDouble() < chance;
+		LogEvent("roll", "-", interest: _interest, count: _count, cap: settings.MaxPerUserMessage, chance: chance, reason: hit ? "hit" : "waiting");
+		return hit;
+	}
+
+	private void CommitDecision()
+	{
+		_interest = 0;
 		_count++;
-		return true;
-	}
-
-	/// <summary>
-	/// 闸门不过时暂存。只暂存"闲聊"由头：窥屏要现拍，攒下来的画面描述会过期，没意义。
-	/// </summary>
-	private void StageCue(ProactiveSettings settings, ProactiveContextProbe.ProbeResult probe, DateTimeOffset nowUtc, string reason)
-	{
-		AmbientCue? cue = BuildIdleCue(settings, probe, nowUtc);
-		if (cue == null)
-		{
-			LogEvent("skipped", "-", reason: "no_source", extra: "; gate=" + reason);
-			return;
-		}
-		_staged.TryEnqueue(cue, out AmbientCue? dropped);
-		LogEvent("staged", cue.SourceTag, interest: _interest, count: _count, cap: settings.MaxPerUserMessage, reason: reason, extra: "; expires_in=" + Math.Max(5, settings.StageExpireSeconds) + "; staged=" + _staged.Count + ((dropped != null) ? ("; dropped=" + dropped.SourceTag) : ""));
-	}
-
-	/// <summary>闸门通过、该开口了：按权重选来源；选中窥屏就先截屏+转述，否则直接造闲聊由头。</summary>
-	private void CueAndDeliver(ProactiveSettings settings, ProactiveContextProbe.ProbeResult probe, DateTimeOffset nowUtc, bool test)
-	{
-		AmbientCueSource? picked = _generator.PickSource(settings);
-		if (!picked.HasValue)
-		{
-			LogEvent("skipped", test ? TestSourceTag : "-", reason: "no_source");
-			return;
-		}
-		AmbientCueSource source = picked.GetValueOrDefault();
-		if (source == AmbientCueSource.Screen)
-		{
-			if (CanPeek(settings, out string peekReason))
-			{
-				BeginPeek(settings, probe, nowUtc, test);
-				return;
-			}
-			LogEvent("skipped", "screen", reason: "peek_unavailable:" + peekReason);
-			source = AmbientCueSource.IdleChat;
-		}
-		if (source != AmbientCueSource.IdleChat)
-		{
-			LogEvent("skipped", test ? TestSourceTag : "-", reason: "no_source");
-			return;
-		}
-		AmbientCue? cue = BuildIdleCue(settings, probe, nowUtc);
-		if (cue == null)
-		{
-			LogEvent("skipped", test ? TestSourceTag : "-", reason: "no_source");
-			return;
-		}
-		Deliver(cue, settings, test, staged: false);
+		_preferWaitStarted = null;
 	}
 
 	private AmbientCue? BuildIdleCue(ProactiveSettings settings, ProactiveContextProbe.ProbeResult probe, DateTimeOffset nowUtc)
@@ -509,310 +377,281 @@ internal sealed class ProactiveChatService : IDisposable
 		return _generator.TryCreate(settings, AmbientCueSource.IdleChat, idleSeconds, nowUtc, null, SceneMemoryStore.BuildReference(_sceneMemory, settings.SceneMemoryInjectCount));
 	}
 
-	/// <summary>
-	/// 现在能不能截屏：窥屏开关 + 视觉配置 + Q8 的硬上限 + 失败退避。
-	/// <paramref name="reason"/> 会写进日志和页面提示，别再让「没触发」变成黑盒。
-	/// </summary>
-	private bool CanPeek(ProactiveSettings settings, out string reason)
+	private string PeekDenial(ProactiveSettings settings, LlmProfileSettings? profile, PeekChannel channel, DateTimeOffset now)
 	{
-		reason = "";
-		if (!settings.Sources.Screen)
+		if (!settings.Sources.Screen) return "source_off";
+		if (profile == null) return "vision_unconfigured";
+		if (_peek != null) return "peeking";
+		if (channel == PeekChannel.Manual)
 		{
-			reason = "source_off";
-			return false;
+			return now < _nextManualPeek ? WithSeconds("manual_interval", _nextManualPeek - now) : "";
 		}
-		if (string.IsNullOrWhiteSpace(settings.VisionProfileId))
+		if (profile == _failedProfile)
 		{
-			reason = "vision_unconfigured";
-			return false;
-		}
-		DateTimeOffset nowUtc = DateTimeOffset.UtcNow;
-		if (_lastPeekFailureAtUtc != DateTimeOffset.MinValue && (nowUtc - _lastPeekFailureAtUtc).TotalSeconds < PeekFailureBackoffSeconds)
-		{
-			reason = "failure_backoff; left_s=" + (int)Math.Ceiling(PeekFailureBackoffSeconds - (nowUtc - _lastPeekFailureAtUtc).TotalSeconds) + "; failures=" + _peekFailureCount;
-			return false;
-		}
-		if (settings.PeekMinIntervalSeconds > 0 && _lastPeekAtUtc != DateTimeOffset.MinValue)
-		{
-			double left = (double)settings.PeekMinIntervalSeconds - (nowUtc - _lastPeekAtUtc).TotalSeconds;
-			if (left > 0.0)
+			if (_visionConfigurationError != null) return "vision_configuration";
+			if (now < _retryVisionAt)
 			{
-				reason = "min_interval; left_s=" + (int)Math.Ceiling(left);
-				return false;
+				return WithSeconds(_peekFailureCount >= 3 ? "vision_degraded" : "failure_backoff", _retryVisionAt - now);
 			}
 		}
-		if (settings.PeekMaxPerDay > 0)
+		if (channel == PeekChannel.Scheduled)
 		{
-			RollPeekDay(nowUtc);
-			if (_peekCountToday >= settings.PeekMaxPerDay)
-			{
-				reason = "daily_cap; used=" + _peekCountToday + "; cap=" + settings.PeekMaxPerDay;
-				return false;
-			}
+			if (settings.PeekMaxPerDay > 0 && _scheduledPeeksToday >= settings.PeekMaxPerDay) return "daily_cap";
+			var remaining = TimeSpan.FromSeconds(settings.PeekMinIntervalSeconds) - (now - _lastScheduledPeek);
+			return remaining > TimeSpan.Zero ? WithSeconds("min_interval", remaining) : "";
 		}
-		return true;
+		return settings.PeekActivityMaxPerDay > 0 && _activityPeeksToday >= settings.PeekActivityMaxPerDay ? "activity_daily_cap" : "";
 	}
 
-	/// <summary>把内部原因翻成人话，给页面提示用。</summary>
-	internal static string DescribePeekDenial(string reason)
+	private static string WithSeconds(string reason, TimeSpan remaining) => $"{reason}|{Math.Ceiling(remaining.TotalSeconds)}";
+
+	private static string DescribePeekDenial(string reason)
 	{
-		if (string.IsNullOrEmpty(reason))
+		int separator = reason.IndexOf('|');
+		string code = separator < 0 ? reason : reason[..separator];
+		string detail = separator < 0 ? "" : $"（约 {reason[(separator + 1)..]} 秒）";
+		string label = code switch
 		{
-			return "";
-		}
-		if (reason.StartsWith("vision_unconfigured", StringComparison.Ordinal))
-		{
-			return "窥屏没开：还没选视觉模型（去「模型 / API」里挑一个 profile 填到「视觉模型」）";
-		}
-		if (reason.StartsWith("source_off", StringComparison.Ordinal))
-		{
-			return "窥屏没开：窥屏开关是关的";
-		}
-		if (reason.StartsWith("min_interval", StringComparison.Ordinal))
-		{
-			return "窥屏太频繁：距上次不足最小间隔（" + reason.Substring("min_interval; ".Length) + "）";
-		}
-		if (reason.StartsWith("daily_cap", StringComparison.Ordinal))
-		{
-			return "窥屏已达当天上限（" + reason.Substring("daily_cap; ".Length) + "）";
-		}
-		if (reason.StartsWith("failure_backoff", StringComparison.Ordinal))
-		{
-			return "上一次窥屏失败了，稍后再试（" + reason.Substring("failure_backoff; ".Length) + "）";
-		}
-		return reason;
+			"source_off" => "窥屏开关已关闭",
+			"vision_unconfigured" => "请在模型/API 中保存视觉模型、地址与密钥，再选择该配置",
+			"vision_configuration" => "视觉配置无法使用，请检查地址、模型、协议和密钥，也可手动重试",
+			"daily_cap" => "自动窥屏已达当天上限（本地零点重置）",
+			"activity_daily_cap" => "活动窥屏已达当天上限（本地零点重置）",
+			"min_interval" => "等待自动窥屏最小间隔",
+			"manual_interval" => "两次手动试窥屏至少间隔 10 秒",
+			"vision_degraded" => "视觉模型连续失败，已暂停自动窥屏",
+			"failure_backoff" => "视觉请求失败，等待重试",
+			"peeking" => "正在等待视觉转述",
+			"timeout" or "watchdog_timeout" => "视觉请求超时",
+			"capture_timeout" => "截图耗时过长",
+			"capture_black_frame" => "未取得可用的桌面画面",
+			"network_error" => "连接视觉服务失败",
+			"peek_empty" or "empty_reply" => "视觉模型未返回画面描述",
+			"chat_focused" => "聊天输入框有焦点",
+			"generating" or "conversation_active" or "speech_active" => "当前对话正在进行",
+			"story" or "character_state" => "角色当前忙碌",
+			"chat_unavailable" => "请先完成聊天所用的 API 配置，或等配置操作结束",
+			_ => reason
+		};
+		return label + detail;
 	}
 
-	private void RollPeekDay(DateTimeOffset nowUtc)
+	private void RollPeekDay(DateTimeOffset now)
 	{
-		if (_peekDayUtc == DateTimeOffset.MinValue || _peekDayUtc.UtcDateTime.Date != nowUtc.UtcDateTime.Date)
+		DateTime localDay = now.LocalDateTime.Date;
+		if (_peekDay != localDay)
 		{
-			_peekDayUtc = nowUtc;
-			_peekCountToday = 0;
+			_peekDay = localDay;
+			_scheduledPeeksToday = 0;
+			_activityPeeksToday = 0;
 		}
 	}
 
-	/// <summary>
-	/// 截屏 → 视觉转述 → 造窥屏由头 → 投放。全程失败都按 2.5 降级成普通话题，
-	/// 闲聊也关就本轮不开口（兴趣已消耗，不补偿）。
-	/// </summary>
-	private void BeginPeek(ProactiveSettings settings, ProactiveContextProbe.ProbeResult probe, DateTimeOffset nowUtc, bool test)
+	private void BeginPeek(PeekChannel channel, LlmProfileSettings profile, ActivityCategory activity, DateTimeOffset utc, bool test, bool usesQuota)
 	{
-		if (_peeking)
-		{
-			LogEvent("skipped", "screen", reason: "peeking");
-			return;
-		}
-		_peeking = true;
-		_peekStartedAt = Time.unscaledTime;
-		// Q9：识图这几秒也显示"思考中"，避免看起来像卡住。
+		long id = ++_nextPeekId;
+		int timeout = _settings.VisionTimeoutSeconds;
+		_lastPeekResult = $"{utc.ToLocalTime():HH:mm:ss} · {profile.DisplayName} / {profile.ModelId} · 正在窥屏";
 		ShowThinkingSafe();
-		ScreenCapture.CaptureResult capture;
 		try
 		{
-			capture = ScreenCapture.TryCapture();
-		}
-		catch (Exception error)
-		{
-			_peeking = false;
-			_peekStartedAt = 0.0;
-			MarkPeekFailed();
-			DegradeToIdle(settings, probe, nowUtc, test, "capture_failed; code=" + error.GetType().Name);
-			return;
-		}
-		if (!capture.Ok)
-		{
-			_peeking = false;
-			_peekStartedAt = 0.0;
-			MarkPeekFailed();
-			DegradeToIdle(settings, probe, nowUtc, test, "capture_" + capture.Reason);
-			return;
-		}
-		byte[] jpeg = capture.Jpeg!;
-		LogEvent("peek", "screen", extra: "; capture_ms=" + capture.ElapsedMs + "; bytes=" + jpeg.Length + "; w=" + capture.Width + "; h=" + capture.Height + "; vision=" + settings.VisionProfileId + "; test=" + Bool(test));
-		string? sceneReference = SceneMemoryStore.BuildReference(_sceneMemory, settings.SceneMemoryInjectCount);
-		_controller.TranscribeScreen(jpeg, settings.VisionProfileId, ScreenPeekTimeoutSeconds, delegate(string? description)
-		{
-			_peeking = false;
-			_peekStartedAt = 0.0;
-			if (_disposed)
+			ScreenCapture.CaptureResult capture = ScreenCapture.TryCapture();
+			if (!capture.Ok || capture.ElapsedMs > 3000)
 			{
 				EndThinkingSafe();
+				PeekFailed(id, channel, profile, utc, capture.Ok ? "capture_timeout" : "capture_" + capture.Reason);
 				return;
 			}
-			if (string.IsNullOrWhiteSpace(description))
-			{
-				MarkPeekFailed();
-				DegradeToIdle(settings, probe, nowUtc, test, "peek_failed");
-				return;
-			}
-			// 成功才计入「最小间隔」和「每天上限」：失败不该让用户白等 5 分钟。
-			_lastPeekAtUtc = DateTimeOffset.UtcNow;
-			_peekFailureCount = 0;
-			if (settings.PeekMaxPerDay > 0)
-			{
-				RollPeekDay(_lastPeekAtUtc);
-				_peekCountToday++;
-			}
-			// 2.4 ②：写场景记忆（只有文字，环形保留）。
-			_sceneMemory = SceneMemoryStore.Append(_sceneMemoryPath, _sceneMemory, description!, nowUtc, settings.SceneMemoryLimit, settings.SceneMemoryDays);
-			AmbientCue? cue = _generator.TryCreate(settings, AmbientCueSource.Screen, 0, nowUtc, description, sceneReference);
-			if (cue == null)
-			{
-				DegradeToIdle(settings, probe, nowUtc, test, "peek_cue_missing");
-				return;
-			}
-			// 先把我们自己的"思考中"收掉再复检闸门：否则 IsConversationActive 会被自己的思考气泡点亮，
-			// 每一轮窥屏都会误判成 conversation_active。
+			var cancellation = new CancellationTokenSource();
+			var task = _controller.TranscribeScreenAsync(capture.Jpeg!, profile, timeout, cancellation.Token);
+			_peek = new PeekAttempt(id, channel, activity, test, usesQuota, utc,
+				Time.unscaledTimeAsDouble + timeout + 5, profile, cancellation, task);
+			LogEvent("peek", "screen", extra: $"; attempt_id={id}; channel={channel}; capture_ms={capture.ElapsedMs}; timeout_s={timeout}");
+		}
+		catch (Exception error)
+		{
 			EndThinkingSafe();
-			string gate = EvaluateGate(_probe.Probe());
-			if (gate.Length > 0)
-			{
-				_staged.TryEnqueue(cue, out AmbientCue? dropped);
-				LogEvent("staged", cue.SourceTag, reason: gate, extra: "; expires_in=" + Math.Max(5, settings.StageExpireSeconds) + "; staged=" + _staged.Count + ((dropped != null) ? ("; dropped=" + dropped.SourceTag) : ""));
-				return;
-			}
-			Deliver(cue, settings, test, staged: false);
-		});
+			PeekFailed(id, channel, profile, utc, "capture_" + error.GetType().Name);
+		}
 	}
 
-	private void MarkPeekFailed()
+	private void UpdatePeek(double now)
 	{
-		_lastPeekFailureAtUtc = DateTimeOffset.UtcNow;
-		_peekFailureCount++;
+		if (_peek is not { } attempt)
+		{
+			return;
+		}
+		if (!attempt.Task.IsCompleted)
+		{
+			if (now >= attempt.Deadline)
+			{
+				CancelPeek("watchdog_timeout");
+				PeekFailed(attempt.Id, attempt.Channel, attempt.Profile, attempt.CapturedAt, "watchdog_timeout");
+			}
+			return;
+		}
+		if (attempt.Profile != _controller.GetVisionProfile(_settings.VisionProfileId))
+		{
+			CancelPeek("vision_changed");
+			return;
+		}
+		_peek = null;
+		attempt.Cancellation.Dispose();
+		EndThinkingSafe();
+		(string? description, string? error) = attempt.Task.GetAwaiter().GetResult();
+		if (description == null)
+		{
+			PeekFailed(attempt.Id, attempt.Channel, attempt.Profile, attempt.CapturedAt, error ?? "peek_empty");
+			return;
+		}
+		DateTimeOffset utc = DateTimeOffset.UtcNow;
+		RollPeekDay(utc);
+		_peekFailureCount = 0;
+		_failedProfile = null;
+		_visionConfigurationError = null;
+		_retryVisionAt = default;
+		if (attempt.Channel == PeekChannel.Activity)
+		{
+			_activityPeeksToday++;
+			_lastActivityPeeks[attempt.Activity] = utc;
+			_activityPeekDueAt = -1;
+		}
+		else if (attempt.Channel == PeekChannel.Scheduled)
+		{
+			_scheduledPeeksToday++;
+			_lastScheduledPeek = utc;
+			_preferWaitStarted = null;
+		}
+		string scheduledDenial = PeekDenial(_settings, attempt.Profile, PeekChannel.Scheduled, utc);
+		_peekAvailability = scheduledDenial.Length == 0 ? "自动窥屏可用" : DescribePeekDenial(scheduledDenial);
+		ReportPeek(attempt.Id, attempt.Channel, attempt.Profile, attempt.CapturedAt, "视觉转述成功", "ok");
+		ProactiveSettings settings = _settings;
+		string? sceneReference = SceneMemoryStore.BuildReference(_sceneMemory, settings.SceneMemoryInjectCount);
+		_sceneMemory = SceneMemoryStore.Append(_sceneMemoryPath, _sceneMemory, description, attempt.CapturedAt, settings.SceneMemoryLimit, settings.SceneMemoryDays);
+		AmbientCue? cue = _generator.TryCreate(settings, AmbientCueSource.Screen, 0, attempt.CapturedAt, description, sceneReference);
+		if (cue == null || cue.IsExpired(utc))
+		{
+			LogEvent("skipped", "screen", reason: "peek_cue_expired", extra: $"; attempt_id={attempt.Id}");
+			return;
+		}
+		string gate = EvaluateGate(_probe.Probe());
+		if (gate.Length != 0)
+		{
+			_staged.TryEnqueue(cue, out _);
+			if (attempt.UsesQuota) CommitDecision();
+			LogEvent("staged", cue.SourceTag, reason: gate, extra: $"; attempt_id={attempt.Id}");
+			return;
+		}
+		Deliver(cue, settings, attempt.Test, staged: false, attempt.UsesQuota);
 	}
 
-	/// <summary>
-	/// 「现在试一次窥屏」：绕过兴趣与权重，但不绕过视觉配置、最小间隔、当天上限与失败退避。
-	/// 返回空串表示已经发起；否则是给人看的原因。
-	/// </summary>
+	private void PeekFailed(long id, PeekChannel channel, LlmProfileSettings profile, DateTimeOffset started, string reason)
+	{
+		if (profile != _failedProfile)
+		{
+			_failedProfile = profile;
+			_visionConfigurationError = null;
+			_peekFailureCount = 0;
+		}
+		if (reason is "vision_configuration" or "key_required" or "invalid_key" or "invalid_url" or "model_required" or "api_format" or "redirect_blocked")
+		{
+			_visionConfigurationError = reason;
+		}
+		else if (reason != "cancelled")
+		{
+			_peekFailureCount = Math.Min(_peekFailureCount + 1, 4);
+			_retryVisionAt = DateTimeOffset.UtcNow.AddSeconds(_peekFailureCount switch { 1 => 30, 2 => 60, _ => 300 });
+		}
+		_peekAvailability = _visionConfigurationError != null ? DescribePeekDenial("vision_configuration") :
+			DescribePeekDenial(PeekDenial(_settings, profile, PeekChannel.Scheduled, DateTimeOffset.UtcNow));
+		ReportPeek(id, channel, profile, started, "失败 · " + DescribePeekDenial(reason), reason);
+	}
+
+	private void ReportPeek(long id, PeekChannel channel, LlmProfileSettings profile, DateTimeOffset started, string label, string reason)
+	{
+		double elapsed = Math.Max(0, (DateTimeOffset.UtcNow - started).TotalSeconds);
+		_lastPeekResult = $"{started.ToLocalTime():HH:mm:ss} · {profile.DisplayName} / {profile.ModelId} · {label}（{elapsed:F1} 秒）";
+		LogEvent("peek_finished", "screen", reason: reason, extra: $"; attempt_id={id}; channel={channel}; elapsed_s={elapsed:F1}; text_logged=false");
+	}
+
+	private void CancelPeek(string reason)
+	{
+		if (_peek is not { } attempt)
+		{
+			return;
+		}
+		_peek = null;
+		attempt.Cancellation.Cancel();
+		EndThinkingSafe();
+		ReportPeek(attempt.Id, attempt.Channel, attempt.Profile, attempt.CapturedAt, "已取消", reason);
+		_ = attempt.Task.ContinueWith(completed =>
+		{
+			attempt.Cancellation.Dispose();
+			LogEvent("stale_callback", "screen", reason: reason, extra: $"; attempt_id={attempt.Id}");
+		}, TaskScheduler.Default);
+	}
+
+	internal string PeekStatus => !_settings.Enabled ? "主动对话未开启" :
+		!_settings.Sources.Screen ? "窥屏开关已关闭" :
+		(_peek != null ? "正在等待视觉转述" : _peekAvailability) + "\n上次：" + _lastPeekResult;
+
 	internal string RequestTestPeek()
 	{
-		if (_disposed)
-		{
-			return "主动对话服务未就绪";
-		}
+		if (_disposed) return "主动对话服务未就绪";
+		ReloadSettingsIfChanged();
 		ProactiveSettings settings = _settings;
-		if (!settings.Enabled)
-		{
-			return "先打开「主动对话」总开关（窥屏依附于主动对话）";
-		}
-		if (!CanPeek(settings, out string reason))
-		{
-			return DescribePeekDenial(reason);
-		}
-		if (_peeking)
-		{
-			return "上一次窥屏还没结束，等一下";
-		}
-		try
-		{
-			BeginPeek(settings, _probe.Probe(), DateTimeOffset.UtcNow, test: true);
-			LogEvent("peek_manual", "screen");
-			return "";
-		}
-		catch (Exception error)
-		{
-			return "发起窥屏失败：" + error.GetType().Name;
-		}
+		if (!settings.Enabled) return "请先打开主动对话";
+		DateTimeOffset utc = DateTimeOffset.UtcNow;
+		LlmProfileSettings? vision = _controller.GetVisionProfile(settings.VisionProfileId);
+		string denial = PeekDenial(settings, vision, PeekChannel.Manual, utc);
+		if (denial.Length != 0) return DescribePeekDenial(denial);
+		var probe = _probe.Probe();
+		string gate = EvaluateGate(probe);
+		if (gate.Length != 0) return DescribePeekDenial(gate);
+		_nextManualPeek = utc.AddSeconds(10);
+		BeginPeek(PeekChannel.Manual, vision!, probe.Activity, utc, test: true, usesQuota: false);
+		return _peek == null ? _lastPeekResult : "";
 	}
 
-	/// <summary>窥屏失败 → 退化成普通闲聊由头；闲聊也关就本轮不开口（不补说、不弹错）。</summary>
-	private void DegradeToIdle(ProactiveSettings settings, ProactiveContextProbe.ProbeResult probe, DateTimeOffset nowUtc, bool test, string reason)
+	private void ShowThinkingSafe() => _bridge.ShowThinking();
+
+	private void EndThinkingSafe() => _bridge.EndThinking();
+
+	private void Deliver(AmbientCue cue, ProactiveSettings settings, bool test, bool staged, bool usesQuota)
 	{
-		AmbientCue? cue = BuildIdleCue(settings, probe, nowUtc);
-		if (cue == null)
+		if (_generating || _disposed || !_controller.CanStartProactive)
 		{
-			EndThinkingSafe();
-			LogEvent("skipped", "screen", reason: reason + "; idle_chat_off");
+			LogEvent("skipped", cue.SourceTag, reason: "chat_unavailable");
 			return;
 		}
-		LogEvent("degraded", "idleChat", reason: reason);
-		Deliver(cue, settings, test, staged: false);
-	}
-
-	private void ShowThinkingSafe()
-	{
-		try
-		{
-			_bridge.ShowThinking();
-		}
-		catch (Exception)
-		{
-		}
-	}
-
-	private void EndThinkingSafe()
-	{
-		try
-		{
-			_bridge.EndThinking();
-		}
-		catch (Exception)
-		{
-		}
-	}
-
-	private void Deliver(AmbientCue cue, ProactiveSettings settings, bool test, bool staged)
-	{
-		if (_generating || _disposed)
-		{
-			LogEvent("skipped", cue.SourceTag, reason: "generating");
-			return;
-		}
-		string tag = test ? (cue.SourceTag + "(test)") : cue.SourceTag;
-		if ((_controller.IsGenerating))
-		{
-			// 聊天正在生成：本轮放弃，不排队、不消耗兴趣。
-			LogEvent("skipped", tag, interest: _interest, count: _count, cap: settings.MaxPerUserMessage, reason: "generating");
-			return;
-		}
+		string tag = test ? cue.SourceTag + "(test)" : cue.SourceTag;
+		long userMessageVersion = _userMessageVersion;
 		_generating = true;
-		_lastProactiveAt = Time.unscaledTime;
-		LogEvent("delivered", tag, interest: _interest, count: _count, cap: settings.MaxPerUserMessage, reason: staged ? "staged" : (test ? "test_mode" : "rolled"), extra: "; topic=" + ((_generator.LastTopicShape.Length == 0) ? "-" : _generator.LastTopicShape) + "; recent=" + _generator.RecentReplyCount);
+		LogEvent("delivered", tag, interest: _interest, count: _count, cap: settings.MaxPerUserMessage,
+			reason: staged ? "staged" : test ? "test_mode" : "scheduled");
 		try
 		{
-			_bridge.ShowThinking();
-		}
-		catch (Exception error)
-		{
-			_generating = false;
-			LogEvent("skipped", tag, reason: "thinking_failed; code=" + error.GetType().Name);
-			return;
-		}
-		try
-		{
-			_controller.SendProactive(cue.Instruction, delegate(bool ok)
+			ShowThinkingSafe();
+			_controller.SendProactive(cue.Instruction, ok =>
 			{
 				_generating = false;
-				try
+				EndThinkingSafe();
+				if (ok)
 				{
-					_bridge.EndThinking();
+					_lastProactiveAt = Time.unscaledTimeAsDouble;
+					if (usesQuota && userMessageVersion == _userMessageVersion) CommitDecision();
 				}
-				catch (Exception)
-				{
-				}
-				if (!ok)
+				else
 				{
 					LogEvent("skipped", tag, reason: "generate_failed");
 				}
-			}, tag, delegate(string? reply)
-			{
-				// 记住她刚主动说过什么：下一轮指令里会明确要求别复读同一个话题。
-				_generator.RememberReply(reply);
-			});
+			}, tag, _generator.RememberReply);
 		}
-		catch (Exception error2)
+		catch (Exception error)
 		{
 			_generating = false;
-			try
-			{
-				_bridge.EndThinking();
-			}
-			catch (Exception)
-			{
-			}
-			LogEvent("skipped", tag, reason: "send_failed; code=" + error2.GetType().Name);
+			EndThinkingSafe();
+			LogEvent("skipped", tag, reason: "send_failed; code=" + error.GetType().Name);
 		}
 	}
 
@@ -822,7 +661,7 @@ internal sealed class ProactiveChatService : IDisposable
 		{
 			return "chat_focused";
 		}
-		if (_controller.IsGenerating || _generating || _peeking)
+		if (_controller.IsGenerating || _generating || _peek != null)
 		{
 			return "generating";
 		}
@@ -833,6 +672,10 @@ internal sealed class ProactiveChatService : IDisposable
 		if (_bridge != null && _bridge.IsConversationActive)
 		{
 			return "conversation_active";
+		}
+		if (!_controller.CanStartProactive)
+		{
+			return "chat_unavailable";
 		}
 		if (probe.StoryPerforming)
 		{
@@ -865,6 +708,14 @@ internal sealed class ProactiveChatService : IDisposable
 		ProactiveSettings previous = _settings;
 		ProactiveSettings reloaded = ProactiveSettingsStore.LoadOrCreate(_settingsPath, out string? diagnostic);
 		_settings = reloaded;
+		_nextTickAt = Time.unscaledTimeAsDouble;
+		_nextTestTickAt = _nextTickAt;
+		_preferWaitStarted = null;
+		if (!reloaded.Enabled || !reloaded.Sources.Screen || reloaded.VisionProfileId != previous.VisionProfileId)
+		{
+			CancelPeek("settings_changed");
+			_staged.Clear();
+		}
 		if (reloaded.StageLimit != previous.StageLimit)
 		{
 			_staged = new StagedCueQueue(reloaded.StageLimit);
@@ -876,7 +727,7 @@ internal sealed class ProactiveChatService : IDisposable
 		}
 		else if (!previous.Enabled)
 		{
-			_lastUserMessageAt = Time.unscaledTime;
+			_lastUserMessageAt = Time.unscaledTimeAsDouble;
 			_nextTickAt = _lastUserMessageAt;
 			_testDelivered = false;
 		}
@@ -885,10 +736,8 @@ internal sealed class ProactiveChatService : IDisposable
 		{
 			LogPrivacyNotice();
 		}
-		// 用户主动关掉窥屏：把计时清掉，重新打开时不会被硬上限挡住。
 		if (previous.Sources.Screen && !reloaded.Sources.Screen)
 		{
-			_lastPeekAtUtc = DateTimeOffset.MinValue;
 			Log("module=Proactive; state=screen_capture_off; detail=已停止截屏；已存在的场景记忆保留，可用 sceneMemoryLimit=0 清空");
 		}
 		Log("module=Proactive; state=settings_reloaded; enabled=" + Bool(reloaded.Enabled) + "; target_s=" + reloaded.TargetIntervalSeconds + "; period_s=" + reloaded.CheckPeriodSeconds + "; cap=" + reloaded.MaxPerUserMessage + "; test_mode=" + Bool(reloaded.TestMode.Enabled) + "; peek=" + Bool(reloaded.Sources.Screen && !string.IsNullOrWhiteSpace(reloaded.VisionProfileId)) + ((diagnostic != null) ? ("; reason=" + diagnostic) : ""));
@@ -982,7 +831,7 @@ internal sealed class ProactiveChatService : IDisposable
 		if (!_disposed)
 		{
 			_disposed = true;
-			_peeking = false;
+			CancelPeek("disposed");
 			_staged.Clear();
 		}
 	}
