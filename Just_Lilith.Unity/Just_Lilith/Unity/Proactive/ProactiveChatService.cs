@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using BepInEx.Logging;
@@ -126,7 +127,6 @@ internal sealed class ProactiveChatService : IDisposable
 		_generator = new ProactiveGenerator(_random);
 		_settings = ProactiveSettingsStore.LoadOrCreate(settingsPath, out string? diagnostic);
 		_prompts = ProactivePromptsStore.LoadOrCreate(_promptsPath, out string? promptsDiagnostic);
-		_generator.Prompts = _prompts;
 		_controller.SetProactivePrompts(_prompts);
 		_promptsStamp = ReadPromptsStamp();
 		_staged = new StagedCueQueue(_settings.StageLimit);
@@ -139,7 +139,7 @@ internal sealed class ProactiveChatService : IDisposable
 		}
 		if (promptsDiagnostic != null)
 		{
-			Log("module=Proactive; state=prompts_fallback; reason=" + promptsDiagnostic + "; path_preserved=true");
+			Log("module=Proactive; state=prompts_diagnostic; reason=" + promptsDiagnostic + "; path_preserved=true");
 		}
 		Log("module=Proactive; state=prompts; path=" + _promptsPath + "; shapes=" + ((_prompts.TopicShapes == null) ? 0 : _prompts.TopicShapes.Count));
 		Log("module=Proactive; state=ready; enabled=" + Bool(_settings.Enabled) + "; target_s=" + _settings.TargetIntervalSeconds + "; period_s=" + _settings.CheckPeriodSeconds + "; cap=" + _settings.MaxPerUserMessage + "; increment=" + InterestModel.DescribeIncrement(InterestModel.SolveIncrement(_settings.TargetIntervalSeconds, _settings.MaxPerUserMessage, _settings.CheckPeriodSeconds)) + "; peek=" + Bool(_settings.Sources.Screen && !string.IsNullOrWhiteSpace(_settings.VisionProfileId)) + "; scene_memory=" + _sceneMemory.Count);
@@ -373,8 +373,7 @@ internal sealed class ProactiveChatService : IDisposable
 		{
 			return null;
 		}
-		int idleSeconds = IdleSeconds(probe) ?? Math.Max(0, (int)(Time.unscaledTime - _lastUserMessageAt));
-		return _generator.TryCreate(settings, AmbientCueSource.IdleChat, idleSeconds, nowUtc, null, SceneMemoryStore.BuildReference(_sceneMemory, settings.SceneMemoryInjectCount));
+		return ProactiveGenerator.CreateCue(settings, AmbientCueSource.IdleChat, nowUtc, IdleSeconds(probe));
 	}
 
 	private string PeekDenial(ProactiveSettings settings, LlmProfileSettings? profile, PeekChannel channel, DateTimeOffset now)
@@ -526,10 +525,9 @@ internal sealed class ProactiveChatService : IDisposable
 		_peekAvailability = scheduledDenial.Length == 0 ? "自动窥屏可用" : DescribePeekDenial(scheduledDenial);
 		ReportPeek(attempt.Id, attempt.Channel, attempt.Profile, attempt.CapturedAt, "视觉转述成功", "ok");
 		ProactiveSettings settings = _settings;
-		string? sceneReference = SceneMemoryStore.BuildReference(_sceneMemory, settings.SceneMemoryInjectCount);
+		AmbientCue cue = ProactiveGenerator.CreateCue(settings, AmbientCueSource.Screen, attempt.CapturedAt, null, description);
 		_sceneMemory = SceneMemoryStore.Append(_sceneMemoryPath, _sceneMemory, description, attempt.CapturedAt, settings.SceneMemoryLimit, settings.SceneMemoryDays);
-		AmbientCue? cue = _generator.TryCreate(settings, AmbientCueSource.Screen, 0, attempt.CapturedAt, description, sceneReference);
-		if (cue == null || cue.IsExpired(utc))
+		if (cue.IsExpired(utc))
 		{
 			LogEvent("skipped", "screen", reason: "peek_cue_expired", extra: $"; attempt_id={attempt.Id}");
 			return;
@@ -632,7 +630,12 @@ internal sealed class ProactiveChatService : IDisposable
 		try
 		{
 			ShowThinkingSafe();
-			_controller.SendProactive(cue.Instruction, ok =>
+			var currentProbe = _probe.Probe();
+			var earlierScenes = cue.Source == AmbientCueSource.Screen ?
+				_sceneMemory.Where(entry => entry.AtUtc < cue.CreatedAt).ToArray() : _sceneMemory;
+			string? sceneMemory = SceneMemoryStore.BuildReference(earlierScenes, Math.Min(settings.SceneMemoryLimit, settings.SceneMemoryInjectCount),
+				settings.SceneMemoryDays, DateTimeOffset.Now);
+			_controller.SendProactive(cue with { IdleSeconds = IdleSeconds(currentProbe), SceneMemory = sceneMemory }, ok =>
 			{
 				_generating = false;
 				EndThinkingSafe();
@@ -645,7 +648,7 @@ internal sealed class ProactiveChatService : IDisposable
 				{
 					LogEvent("skipped", tag, reason: "generate_failed");
 				}
-			}, tag, _generator.RememberReply);
+			}, tag);
 		}
 		catch (Exception error)
 		{
@@ -777,7 +780,6 @@ internal sealed class ProactiveChatService : IDisposable
 		}
 		_promptsStamp = stamp;
 		_prompts = ProactivePromptsStore.LoadOrCreate(_promptsPath, out string? diagnostic);
-		_generator.Prompts = _prompts;
 		_controller.SetProactivePrompts(_prompts);
 		Log("module=Proactive; event=prompts_reloaded; path=" + _promptsPath + "; shapes=" + ((_prompts.TopicShapes == null) ? 0 : _prompts.TopicShapes.Count) + ((diagnostic != null) ? ("; reason=" + diagnostic) : ""));
 	}

@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Just_Lilith.Core.Llm;
 
 namespace Just_Lilith.Core.Proactive;
 
@@ -132,21 +133,26 @@ public static class SceneMemoryStore
 		return list.AsReadOnly();
 	}
 
-	/// <summary>给后续请求用的"我记得刚才看到过…"片段；没有记忆返回 null。</summary>
-	public static string? BuildReference(IReadOnlyList<SceneMemoryEntry> entries, int count)
+	public static string? BuildReference(IReadOnlyList<SceneMemoryEntry> entries, int count) =>
+		BuildReference(entries, count, days: 0, DateTimeOffset.Now);
+
+	/// <summary>给后续请求用的较早桌面记录，按时间倒序展示。</summary>
+	public static string? BuildReference(IReadOnlyList<SceneMemoryEntry> entries, int count, int days, DateTimeOffset now)
 	{
-		ArgumentNullException.ThrowIfNull(entries, "entries");
-		if (entries.Count == 0 || count <= 0)
+		ArgumentNullException.ThrowIfNull(entries);
+		var recent = Trim(entries, now, count, days);
+		if (recent.Count == 0) return null;
+		string[] snapshots = recent.Reverse().Select(entry =>
 		{
-			return null;
-		}
-		List<SceneMemoryEntry> list = entries.Skip(Math.Max(0, entries.Count - count)).ToList();
-		if (list.Count == 0)
-		{
-			return null;
-		}
-		string text = string.Join("；", list.Select((SceneMemoryEntry entry) => entry.Text));
-		return "（你之前瞥见过桌面：" + text + "）";
+			string stamp = ConversationTimeContext.FormatHistoryTime(entry.AtUtc, now);
+			if (entry.AtUtc.ToLocalTime().Date == now.ToLocalTime().Date)
+			{
+				string elapsed = ConversationTimeContext.FormatElapsed(now - entry.AtUtc);
+				stamp = elapsed == "刚刚" ? elapsed : elapsed + "前";
+			}
+			return $"{stamp}瞥见：{entry.Text}";
+		}).ToArray();
+		return "（以前的桌面记录：" + string.Join("；", snapshots) + "）";
 	}
 
 	public static void Save(string path, IReadOnlyList<SceneMemoryEntry> entries)

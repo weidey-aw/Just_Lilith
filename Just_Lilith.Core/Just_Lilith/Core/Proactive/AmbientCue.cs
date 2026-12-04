@@ -10,6 +10,10 @@ namespace Just_Lilith.Core.Proactive;
 /// </summary>
 public sealed record AmbientCue(AmbientCueSource Source, int Weight, string Instruction, DateTimeOffset CreatedAt, DateTimeOffset ExpiresAt, int Priority = 0)
 {
+	public int? IdleSeconds { get; init; }
+	public string? ScreenDescription { get; init; }
+	public string? SceneMemory { get; init; }
+
 	/// <summary>日志里用的短名：idleChat / music / screen。</summary>
 	public string SourceTag
 	{

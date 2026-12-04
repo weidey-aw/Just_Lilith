@@ -13,58 +13,65 @@ public static class ConversationContextBuilder
 
 	public const int HistoryCharacterLimit = 24000;
 
-	public static IReadOnlyList<ChatMessage> BuildRecent(ActiveConversationSnapshot session, string input)
-	{
-		ArgumentNullException.ThrowIfNull(session, "session");
-		ArgumentNullException.ThrowIfNull(input, "input");
-		List<ChatMessage> list = new List<ChatMessage>();
-		foreach (ConversationTurn turn in session.Conversation.Turns)
-		{
-			// 主动轮次没有用户发言：只补她那半句，别塞一条空 user 消息
-			// （空消息会被请求校验拒掉，用户下一次正常聊天就发不出去了）。
-			if (turn.IsAmbient)
-			{
-				if (!string.IsNullOrWhiteSpace(turn.Assistant))
-				{
-					list.Add(new ChatMessage(ChatRole.Assistant, AmbientPrefix + turn.Assistant));
-				}
-				continue;
-			}
-			list.Add(new ChatMessage(ChatRole.User, turn.User));
-			list.Add(new ChatMessage(ChatRole.Assistant, turn.Assistant));
-		}
-		list.Add(new ChatMessage(ChatRole.User, input));
-		return list.AsReadOnly();
-	}
-
-	/// <summary>主动轮次在历史里的前缀，用来和"回应用户"的发言区分开。</summary>
 	public const string AmbientPrefix = "（她主动说的）";
 
-	/// <summary>
-	/// 主动对话的上下文：历史照常渲染（<see cref="ConversationTurn.IsAmbient"/> 的轮次只保留她那半句，
-	/// 加"（她主动说的）"前缀，不造空用户消息），最后追加一条 System 指令。
-	/// <b>不追加 user</b>——由头只是本次请求的指令，不落历史。正常聊天不要用这个方法。
-	/// </summary>
+	public static IReadOnlyList<ChatMessage> BuildRecent(ActiveConversationSnapshot session, string input) =>
+		BuildRecent(session, input, DateTimeOffset.Now, includeClock: true);
+
+	public static IReadOnlyList<ChatMessage> BuildRecent(ActiveConversationSnapshot session, string input, DateTimeOffset now, bool includeClock)
+	{
+		ArgumentNullException.ThrowIfNull(session);
+		ArgumentNullException.ThrowIfNull(input);
+		var messages = BuildHistory(session.Conversation, now);
+		messages.Add(new ChatMessage(ChatRole.User, input));
+		string reminder = ConversationTimeContext.From(session.Conversation, now).BuildReminder(proactive: false, includeClock);
+		if (reminder.Length > 0) messages.Add(new ChatMessage(ChatRole.System, reminder));
+		return messages.AsReadOnly();
+	}
+
 	public static IReadOnlyList<ChatMessage> BuildProactive(ActiveConversationSnapshot session, string instruction)
 	{
-		ArgumentNullException.ThrowIfNull(session, "session");
-		ArgumentNullException.ThrowIfNull(instruction, "instruction");
-		List<ChatMessage> list = new List<ChatMessage>();
-		foreach (ConversationTurn turn in session.Conversation.Turns)
+		ArgumentNullException.ThrowIfNull(session);
+		return BuildProactive(session, instruction, ConversationTimeContext.From(session.Conversation, DateTimeOffset.Now));
+	}
+
+	public static IReadOnlyList<ChatMessage> BuildProactive(ActiveConversationSnapshot session, string instruction, ConversationTimeContext time)
+	{
+		ArgumentNullException.ThrowIfNull(session);
+		ArgumentNullException.ThrowIfNull(instruction);
+		ArgumentNullException.ThrowIfNull(time);
+		var messages = BuildHistory(session.Conversation, time.Now);
+		messages.Add(new ChatMessage(ChatRole.System, time.BuildReminder(proactive: true) + "\n" + instruction));
+		return messages.AsReadOnly();
+	}
+
+	private static List<ChatMessage> BuildHistory(ConversationSnapshot session, DateTimeOffset now)
+	{
+		var turns = session.Turns;
+		var messages = new List<ChatMessage>();
+		int remaining = HistoryCharacterLimit;
+		for (int i = turns.Count - 1; i >= Math.Max(0, turns.Count - HistoryTurnLimit); i--)
 		{
+			ConversationTurn turn = turns[i];
+			string stamp = ConversationTimeContext.FormatHistoryTime(turn.IsAmbient ? turn.AssistantOccurredAtUtc : turn.UserOccurredAtUtc, now);
+			string label = stamp.Length == 0 ? "" : $"[{stamp}] ";
+			remaining -= label.Length + turn.Assistant.Length + (turn.IsAmbient ? AmbientPrefix.Length : turn.User.Length);
+			if (remaining < 0) break;
 			if (turn.IsAmbient)
 			{
 				if (!string.IsNullOrWhiteSpace(turn.Assistant))
 				{
-					list.Add(new ChatMessage(ChatRole.Assistant, AmbientPrefix + turn.Assistant));
+					messages.Add(new ChatMessage(ChatRole.Assistant, label + AmbientPrefix + turn.Assistant));
 				}
-				continue;
 			}
-			list.Add(new ChatMessage(ChatRole.User, turn.User));
-			list.Add(new ChatMessage(ChatRole.Assistant, turn.Assistant));
+			else
+			{
+				messages.Add(new ChatMessage(ChatRole.Assistant, turn.Assistant));
+				messages.Add(new ChatMessage(ChatRole.User, label + turn.User));
+			}
 		}
-		list.Add(new ChatMessage(ChatRole.System, instruction));
-		return list.AsReadOnly();
+		messages.Reverse();
+		return messages;
 	}
 
 	public static string? BuildMemoryReference(ActiveConversationSnapshot session)
@@ -99,32 +106,10 @@ public static class ConversationContextBuilder
 
 	public static IReadOnlyList<ChatMessage> Build(ConversationSnapshot session, string input)
 	{
-		ArgumentNullException.ThrowIfNull(session, "session");
-		ArgumentNullException.ThrowIfNull(input, "input");
-		List<ConversationTurn> list = new List<ConversationTurn>();
-		int num = 0;
-		IReadOnlyList<ConversationTurn> turns = session.Turns;
-		int num2 = turns.Count - 1;
-		while (num2 >= 0 && list.Count < 12)
-		{
-			ConversationTurn conversationTurn = turns[num2];
-			int num3 = conversationTurn.User.Length + conversationTurn.Assistant.Length;
-			if (num + num3 > 24000)
-			{
-				break;
-			}
-			list.Add(conversationTurn);
-			num += num3;
-			num2--;
-		}
-		list.Reverse();
-		List<ChatMessage> list2 = new List<ChatMessage>(list.Count * 2 + 1);
-		foreach (ConversationTurn item in list)
-		{
-			list2.Add(new ChatMessage(ChatRole.User, item.User));
-			list2.Add(new ChatMessage(ChatRole.Assistant, item.Assistant));
-		}
-		list2.Add(new ChatMessage(ChatRole.User, input));
-		return Array.AsReadOnly(list2.ToArray());
+		ArgumentNullException.ThrowIfNull(session);
+		ArgumentNullException.ThrowIfNull(input);
+		var messages = BuildHistory(session, DateTimeOffset.Now);
+		messages.Add(new ChatMessage(ChatRole.User, input));
+		return messages.AsReadOnly();
 	}
 }

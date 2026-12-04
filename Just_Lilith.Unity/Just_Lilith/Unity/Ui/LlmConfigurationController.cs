@@ -52,6 +52,10 @@ public sealed class LlmConfigurationController : IDisposable
 
 	private Task _memoryTask = Task.CompletedTask;
 
+	private readonly ProactiveTopicHistory _topicHistory;
+	private string? _lastClockSession;
+	private DateTimeOffset _lastClockReminder;
+
 	private CancellationTokenSource? _memoryCancellation;
 
 	private string? _memorySessionId;
@@ -352,6 +356,7 @@ public sealed class LlmConfigurationController : IDisposable
 
 	public LlmConfigurationController(IMainThreadDispatcher mainThread, LlmConfigurationView view, string settingsPath, string workspacePath, ManualLogSource log, IOrdinaryChatOutputSink output, IPetStateSnapshotSource petState, MainThreadSpeechController? speech = null, string? agentProjectRoot = null)
 	{
+		_topicHistory = new ProactiveTopicHistory(workspacePath);
 		_mainThread = mainThread;
 		_view = view;
 		_store = new LlmSettingsStore(settingsPath);
@@ -1076,18 +1081,27 @@ public sealed class LlmConfigurationController : IDisposable
 					return (Session: item, WorldBookMatches: item2);
 				}, operation.Token).ConfigureAwait(continueOnCapturedContext: false);
 				ActiveConversationSnapshot loadedSession = await Task.Run(() => _memory.ConsolidateAsync(prepared.Session, profile, operation.Token), operation.Token).ConfigureAwait(continueOnCapturedContext: false);
-				(string SystemPrompt, ActiveConversationSnapshot Session, IReadOnlyList<ChatMessage> Messages, string MemoryReference, string CurrentReference, int WorldBookMatchCount) context = await Task.Run(delegate
+				(string SystemPrompt, ActiveConversationSnapshot Session, IReadOnlyList<ChatMessage> Messages, string MemoryReference, string CurrentReference, int WorldBookMatchCount, DateTimeOffset? ClockReminderAt) context = await Task.Run(delegate
 				{
 					operation.Token.ThrowIfCancellationRequested();
 					string item = _conversation.LoadSystemPrompt();
 					ActiveConversationSnapshot activeConversationSnapshot = _activeConversation.EnsureCanAppend(loadedSession.SessionId, loadedSession.Conversation.Revision, input);
-					IReadOnlyList<ChatMessage> item2 = ConversationContextBuilder.BuildRecent(activeConversationSnapshot, input);
+					var now = DateTimeOffset.Now;
+					bool includeClock = _lastClockSession != activeConversationSnapshot.SessionId ||
+						now - _lastClockReminder >= TimeSpan.FromHours(1) || now < _lastClockReminder ||
+						_lastClockReminder.Offset != now.Offset;
+					IReadOnlyList<ChatMessage> item2 = ConversationContextBuilder.BuildRecent(activeConversationSnapshot, input, now, includeClock);
 					string item3 = ConversationContextBuilder.BuildMemoryReference(activeConversationSnapshot);
 					string item4 = PetStateContextBuilder.CombineWithWorldBook(WorldBookContextBuilder.Build(prepared.WorldBookMatches), petState);
 					operation.Token.ThrowIfCancellationRequested();
-					return (SystemPrompt: item, Session: activeConversationSnapshot, Messages: item2, MemoryReference: item3, CurrentReference: item4, WorldBookMatchCount: prepared.WorldBookMatches.Count);
+					return (SystemPrompt: item, Session: activeConversationSnapshot, Messages: item2, MemoryReference: item3, CurrentReference: item4, WorldBookMatchCount: prepared.WorldBookMatches.Count, ClockReminderAt: includeClock ? (DateTimeOffset?)now : null);
 				}, operation.Token).ConfigureAwait(continueOnCapturedContext: false);
 				ParsedChatReply parsedReply = StructuredChatReply.Parse(await _client.CompleteAsync(profile, context.Messages, StructuredChatReply.BuildSystemPrompt(context.SystemPrompt, speechLanguage), operation.Token, speechLanguage == SpeechLanguage.Japanese, context.MemoryReference, context.CurrentReference).ConfigureAwait(continueOnCapturedContext: false), speechLanguage);
+				if (context.ClockReminderAt is { } clockAt)
+				{
+					_lastClockSession = context.Session.SessionId;
+					_lastClockReminder = clockAt;
+				}
 				string reply = parsedReply.Text;
 				DateTimeOffset receivedAtUtc = DateTimeOffset.UtcNow;
 				bool commitAccepted = false;
@@ -1167,17 +1181,7 @@ public sealed class LlmConfigurationController : IDisposable
 						SetGlobalStatus(_globalStatus);
 					}
 				}).ConfigureAwait(continueOnCapturedContext: false);
-				CancellationTokenSource memoryOperation = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
-				CancellationToken memoryToken = memoryOperation.Token;
-				_memoryCancellation = memoryOperation;
-				_memorySessionId = saved.SessionId;
-				_memoryTask = Task.Run(async delegate
-				{
-					using (memoryOperation)
-					{
-						await ConsolidateInBackgroundAsync(saved, profile, memoryToken).ConfigureAwait(continueOnCapturedContext: false);
-					}
-				});
+				QueueConversationMemory(saved, profile);
 				goto end_IL_0121;
 				end_IL_014f:;
 			}
@@ -1217,6 +1221,21 @@ public sealed class LlmConfigurationController : IDisposable
 			}).ConfigureAwait(continueOnCapturedContext: false);
 			operation.Dispose();
 		}
+	}
+
+	private void QueueConversationMemory(ActiveConversationSnapshot saved, LlmProfileSettings profile)
+	{
+		CancellationTokenSource memoryOperation = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+		CancellationToken memoryToken = memoryOperation.Token;
+		_memoryCancellation = memoryOperation;
+		_memorySessionId = saved.SessionId;
+		_memoryTask = Task.Run(async delegate
+		{
+			using (memoryOperation)
+			{
+				await ConsolidateInBackgroundAsync(saved, profile, memoryToken).ConfigureAwait(continueOnCapturedContext: false);
+			}
+		});
 	}
 
 	private async Task ConsolidateInBackgroundAsync(ActiveConversationSnapshot session, LlmProfileSettings profile, CancellationToken token)
@@ -1385,17 +1404,11 @@ public sealed class LlmConfigurationController : IDisposable
 	/// 失败只记日志（<c>module=Proactive; event=skipped</c>），不弹窗、不写 UI 错误。
 	/// <paramref name="onDone"/> 在主线程处理结果。
 	/// </summary>
-	internal void SendProactive(string instruction, Action<bool> onDone, string? sourceTag = null, Action<string?>? onReply = null)
+	internal void SendProactive(AmbientCue cue, Action<bool> onDone, string? sourceTag = null)
 	{
 		if (Volatile.Read(ref _stopped) != 0 || _chatBusy || _connectionBusy)
 		{
 			LogProactiveSkipped("busy");
-			Complete(onDone, false);
-			return;
-		}
-		if (string.IsNullOrWhiteSpace(instruction))
-		{
-			LogProactiveSkipped("empty_instruction");
 			Complete(onDone, false);
 			return;
 		}
@@ -1412,10 +1425,10 @@ public sealed class LlmConfigurationController : IDisposable
 		CancellationTokenSource operation = _chatCancellation;
 		long generation = Interlocked.Increment(ref _chatGeneration);
 		UpdateBusy();
-		SendProactiveAsync(activeProfile, _settings.Revision, instruction, generation, operation, onDone, sourceTag, onReply);
+		_ = SendProactiveAsync(activeProfile, _settings.Revision, cue, _proactivePrompts, generation, operation, onDone, sourceTag);
 	}
 
-	private async Task SendProactiveAsync(LlmProfileSettings profile, long revision, string instruction, long generation, CancellationTokenSource operation, Action<bool> onDone, string? sourceTag, Action<string?>? onReply)
+	private async Task SendProactiveAsync(LlmProfileSettings profile, long revision, AmbientCue cue, ProactivePrompts prompts, long generation, CancellationTokenSource operation, Action<bool> onDone, string? sourceTag)
 	{
 		bool ok = false;
 		try
@@ -1439,37 +1452,46 @@ public sealed class LlmConfigurationController : IDisposable
 					}
 					proactivePetState = PetStateContextBuilder.CreateSnapshot(new PetStateObservation(DateTimeOffset.UtcNow));
 				}
-				(string SystemPrompt, ActiveConversationSnapshot Session, IReadOnlyList<ChatMessage> Messages, string? MemoryReference, string? CurrentReference, int TurnCount) context = await Task.Run(delegate
+				ActiveConversationSnapshot session = await Task.Run(() =>
+					_activeConversation.LoadOrCreate(profile.ProfileId, profile.ModelId, profile.BaseUrl, profile.ProtectedApiKey), operation.Token).ConfigureAwait(false);
+				if (session.Conversation.Turns.Count >= DreamMemoryPolicy.RecentTurnLimit || session.ShortTermMemories.Count >= DreamMemoryPolicy.ShortTermLimit)
+				{
+					// 会话已到写入上限时，先整理记忆，避免生成无法保存的主动回复。
+					session = await _memory.ConsolidateAsync(session, profile, operation.Token).ConfigureAwait(false);
+				}
+				var context = await Task.Run(delegate
 				{
 					operation.Token.ThrowIfCancellationRequested();
 					string systemPrompt = _conversation.LoadSystemPrompt();
-					// 不在主动路径调 EnsureCanAppend：空 user 会被文本校验挡掉。
-					ActiveConversationSnapshot session = _activeConversation.LoadOrCreate(profile.ProfileId, profile.ModelId, profile.BaseUrl, profile.ProtectedApiKey);
-					IReadOnlyList<ChatMessage> messages = ConversationContextBuilder.BuildProactive(session, instruction);
+					ConversationTimeContext time = ConversationTimeContext.From(session.Conversation, DateTimeOffset.Now);
+					string shape = cue.Source == AmbientCueSource.IdleChat ? _topicHistory.Pick(session.SessionId, prompts.TopicShapes) : "";
+					string instruction = ProactiveInstructionBuilder.Build(prompts, cue, session, time, shape, out int recent);
+					IReadOnlyList<ChatMessage> messages = ConversationContextBuilder.BuildProactive(session, instruction, time);
 					// 只补记忆与状态；世界书要按用户输入匹配，主动路径没有输入，先不带。
 					string? memoryReference = ConversationContextBuilder.BuildMemoryReference(session);
 					string? currentReference = PetStateContextBuilder.CombineWithWorldBook(WorldBookContextBuilder.Build(Array.Empty<WorldBookMatch>()), proactivePetState);
-					return (SystemPrompt: systemPrompt, Session: session, Messages: messages, MemoryReference: memoryReference, CurrentReference: currentReference, TurnCount: session.Conversation.Turns.Count);
+					return (SystemPrompt: systemPrompt, Session: session, Messages: messages, MemoryReference: memoryReference, CurrentReference: currentReference, TurnCount: session.Conversation.Turns.Count, TopicShape: shape, RecentCount: recent);
 				}, operation.Token).ConfigureAwait(continueOnCapturedContext: false);
 				ManualLogSource contextLog = _log;
 				if (contextLog != null)
 				{
-					contextLog.LogInfo("module=Proactive; event=context; source=" + (string.IsNullOrEmpty(sourceTag) ? "idleChat" : sourceTag) + "; turns=" + context.TurnCount + "; memory=" + (context.MemoryReference != null) + "; state=" + (context.CurrentReference != null));
+					contextLog.LogInfo("module=Proactive; event=context; source=" + (string.IsNullOrEmpty(sourceTag) ? "idleChat" : sourceTag) + "; turns=" + context.TurnCount + "; recent=" + context.RecentCount + "; memory=" + (context.MemoryReference != null) + "; state=" + (context.CurrentReference != null));
 				}
 				SpeechLanguage speechLanguage = _speech?.Settings.Language ?? SpeechLanguage.Chinese;
 				bool speechEnabled = _speech?.CanSpeak ?? false;
 				long speechGeneration = _speech?.Generation ?? 0;
 				ParsedChatReply parsedReply = StructuredChatReply.Parse(await _client.CompleteAsync(profile, context.Messages, StructuredChatReply.BuildSystemPrompt(context.SystemPrompt, speechLanguage), operation.Token, speechLanguage == SpeechLanguage.Japanese, context.MemoryReference, context.CurrentReference).ConfigureAwait(continueOnCapturedContext: false), speechLanguage);
 				DateTimeOffset receivedAtUtc = DateTimeOffset.UtcNow;
-				// 先回传正文：主动对话那边要记住「最近说过什么」，用来避免复读同一个话题。
+				operation.Token.ThrowIfCancellationRequested();
+				ActiveConversationSnapshot saved = await Task.Run(() => _activeConversation.AppendAmbientTurn(context.Session.SessionId, context.Session.Conversation.Revision, parsedReply.Text, receivedAtUtc, context.Session.EventsFingerprint, context.Session.ActivationToken)).ConfigureAwait(continueOnCapturedContext: false);
 				try
 				{
-					onReply?.Invoke(parsedReply.Text);
+					_topicHistory.Record(saved.SessionId, context.TopicShape);
 				}
-				catch (Exception)
+				catch (Exception error) when (error is IOException or UnauthorizedAccessException)
 				{
+					_log.LogWarning("module=Proactive; event=topic_history_write_failed; code=" + error.GetType().Name);
 				}
-				ActiveConversationSnapshot saved = await Task.Run(() => _activeConversation.AppendAmbientTurn(context.Session.SessionId, context.Session.Conversation.Revision, parsedReply.Text, receivedAtUtc, context.Session.EventsFingerprint, context.Session.ActivationToken)).ConfigureAwait(continueOnCapturedContext: false);
 				await OnUi(delegate
 				{
 					if (!IsCurrentChat(generation, operation))
@@ -1483,6 +1505,7 @@ public sealed class LlmConfigurationController : IDisposable
 							IsProactive = true
 						};
 						_output.Publish(output);
+						ok = true;
 						_globalStatus = "主动回复已生成，等待气泡显示。";
 						SetGlobalStatus(_globalStatus);
 					}
@@ -1495,8 +1518,11 @@ public sealed class LlmConfigurationController : IDisposable
 						}
 					}
 				}).ConfigureAwait(continueOnCapturedContext: false);
+				if (saved.Conversation.Turns.Count >= DreamMemoryPolicy.RecentTurnLimit || saved.ShortTermMemories.Count >= DreamMemoryPolicy.ShortTermLimit)
+				{
+					QueueConversationMemory(saved, profile);
+				}
 				LogProactiveCommitted(saved.Conversation.Revision, parsedReply.SpeechDiagnostic, sourceTag);
-				ok = true;
 			}
 			catch (OperationCanceledException)
 			{
@@ -1575,8 +1601,9 @@ public sealed class LlmConfigurationController : IDisposable
 		{
 			using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token, token);
 			ProactivePrompts prompts = _proactivePrompts;
+			string captureTime = DateTimeOffset.Now.ToString("yyyy-MM-dd HH:mm:ss zzz");
 			string raw = await _client.TranscribeImageAsync(visionProfile, prompts.ScreenTranscribeSystem,
-				prompts.ScreenTranscribeUser, jpeg, TimeSpan.FromSeconds(timeoutSeconds), cancellation.Token).ConfigureAwait(false);
+				prompts.ScreenTranscribeUser + "\n画面的本地拍摄时间为 " + captureTime + "。", jpeg, TimeSpan.FromSeconds(timeoutSeconds), cancellation.Token).ConfigureAwait(false);
 			string? description = NormalizeScreenDescription(raw);
 			return (description, description == null ? "peek_empty" : null);
 		}

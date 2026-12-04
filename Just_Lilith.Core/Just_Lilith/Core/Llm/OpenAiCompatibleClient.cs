@@ -184,21 +184,19 @@ public sealed class OpenAiCompatibleClient : IDisposable
 		{
 			throw new LlmException("conversation_format", "最新一条消息须为用户输入或系统指令。");
 		}
-		if (!string.IsNullOrWhiteSpace(currentReferenceContext) && lastRole == ChatRole.User)
+		if (!string.IsNullOrWhiteSpace(currentReferenceContext))
 		{
-			string text = currentReferenceContext + "\n\n[本轮用户消息]\n" + list[list.Count - 1]["content"];
-			if (text.Length <= 65536)
+			int last = list.Count - 1;
+			int target = lastRole == ChatRole.System && last > 0 && messages[last - 1].Role == ChatRole.User ? last - 1 : last;
+			string original = list[target]["content"];
+			string heading = messages[target].Role == ChatRole.User ? "[本轮用户消息]" : "[本轮指令]";
+			string combined = currentReferenceContext + "\n\n" + heading + "\n" + original;
+			if (combined.Length > 65536 || num + combined.Length - original.Length > 131072)
 			{
-				if (num + text.Length - list[list.Count - 1]["content"].Length <= 131072)
-				{
-					list[list.Count - 1]["content"] = text;
-					goto IL_03d9;
-				}
+				throw new LlmException("context_length", "本轮参考上下文过长；相关原文件保持不变。");
 			}
-			throw new LlmException("context_length", "本轮参考上下文过长；相关原文件保持不变。");
+			list[target]["content"] = combined;
 		}
-		goto IL_03d9;
-		IL_03d9:
 		if (!string.IsNullOrWhiteSpace(referenceContext))
 		{
 			list.Insert(0, new Dictionary<string, string>

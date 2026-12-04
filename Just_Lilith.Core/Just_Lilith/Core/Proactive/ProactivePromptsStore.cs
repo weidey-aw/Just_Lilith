@@ -40,7 +40,13 @@ public static class ProactivePromptsStore
 				diagnostic = "empty_file";
 				return new ProactivePrompts();
 			}
-			return parsed.Validate();
+			ProactivePrompts sanitized = parsed.Validate();
+			if (sanitized.IdleInstruction.Contains("{duration}", StringComparison.Ordinal) ||
+				sanitized.ScreenCueInstruction.Contains("{duration}", StringComparison.Ordinal))
+			{
+				diagnostic = "deprecated_duration_use_since_last_chat_or_idle";
+			}
+			return sanitized;
 		}
 		catch (Exception error)
 		{
