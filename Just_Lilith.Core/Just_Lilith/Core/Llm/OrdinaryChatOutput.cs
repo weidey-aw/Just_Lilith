@@ -31,6 +31,8 @@ public sealed record OrdinaryChatOutput
 
 	public string? SpeechDiagnostic { get; }
 
+	public bool IsProactive { get; init; }
+
 	public const int TextCharacterLimit = 65536;
 
 	public OrdinaryChatOutput(Guid messageId, string profileId, long settingsRevision, string modelId, string text, DateTimeOffset createdAt, SpeechDirective? speech = null, SpeechLanguage speechLanguage = SpeechLanguage.Chinese, bool speechEnabled = true, string? speechText = null, string? speechDiagnostic = null)

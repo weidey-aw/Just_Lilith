@@ -1,7 +1,5 @@
 using System;
-using System.Collections.Generic;
 using System.Linq;
-using System.Reflection;
 using Just_Lilith.Core.Llm;
 
 namespace Just_Lilith.Sync;
@@ -50,31 +48,5 @@ public static class BubbleSpeechSync
 	public static bool IsReady(DateTimeOffset enqueuedAt, DateTimeOffset now, OrdinaryChatOutput o)
 	{
 		return now - enqueuedAt >= Plan(o).Delay;
-	}
-
-	public static void EnqueueSpeech(object bridge, OrdinaryChatOutput output)
-	{
-		if (!HasSpeech(output))
-		{
-			return;
-		}
-		BindingFlags bindingAttr = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
-		object? value = bridge.GetType().GetField("_messageGate", bindingAttr).GetValue(bridge);
-		Queue<OrdinaryChatOutput> queue = (Queue<OrdinaryChatOutput>)bridge.GetType().GetField("_ttsQueue", bindingAttr).GetValue(bridge);
-		lock (value)
-		{
-			if (queue.Count >= 16)
-			{
-				OrdinaryChatOutput ordinaryChatOutput = queue.Dequeue();
-				try
-				{
-					bridge.GetType().GetMethod("OnSpeechPlaybackSkipped", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)?.Invoke(bridge, new object[1] { ordinaryChatOutput.MessageId });
-				}
-				catch
-				{
-				}
-			}
-			queue.Enqueue(output);
-		}
 	}
 }

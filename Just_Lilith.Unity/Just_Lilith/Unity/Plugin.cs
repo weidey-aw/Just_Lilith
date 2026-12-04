@@ -179,6 +179,7 @@ public sealed class Plugin : BasePlugin
 						_voiceFallback = new VoiceFallbackService(_speech, base.Log);
 					}
 					_voiceFallback.AttachSpeech(_speech);
+					_voiceFallback.DialogueBridge = _gameBridge;
 					_voiceFallback.Install();
 					_ = _voiceFallback.EnsureCacheAsync(cancellationToken);
 					base.Log.LogInfo("module=VoiceFallback; event=cache_started");

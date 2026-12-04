@@ -21,7 +21,6 @@ namespace Just_Lilith.Unity.Game;
 
 public sealed class VoiceFallbackService
 {
-	private static long _suppressUntilUtcTicks;
 
 	private static readonly HashSet<int> UnvoicedLineIds = new HashSet<int>
 	{
@@ -161,10 +160,9 @@ public sealed class VoiceFallbackService
 
 	internal static VoiceFallbackService? Instance { get; private set; }
 
-	internal static void SuppressFor(TimeSpan window)
-	{
-		Interlocked.Exchange(ref _suppressUntilUtcTicks, DateTimeOffset.UtcNow.Add(window).UtcTicks);
-	}
+	internal LlmGameBridge? DialogueBridge { get; set; }
+
+	internal bool IsNativeVoiceActive => (_audio != null && _audio.isPlaying) || _speech?.HasNativeVoice == true;
 
 	public VoiceFallbackService(MainThreadSpeechController? speech, ManualLogSource log)
 	{
@@ -196,9 +194,9 @@ public sealed class VoiceFallbackService
 			Harmony harmony = new Harmony("local.just_lilith.voice_fallback");
 			string installed = "";
 			string failed = "";
-			PatchByArity(harmony, dm, "Say", 6, "SayPrefix6", ref installed, ref failed);
-			PatchByArity(harmony, dm, "Say", 5, "SayPrefix5", ref installed, ref failed);
-			PatchByArity(harmony, dm, "ForceSay", 3, "ForceSayPrefix", ref installed, ref failed);
+			PatchByArity(harmony, dm, "Say", 6, nameof(SayPostfix6), ref installed, ref failed, postfix: true);
+			PatchByArity(harmony, dm, "Say", 5, nameof(SayPostfix5), ref installed, ref failed, postfix: true);
+			PatchByArity(harmony, dm, "ForceSay", 3, nameof(ForceSayPostfix), ref installed, ref failed, postfix: true);
 			Type type = null;
 			try
 			{
@@ -225,36 +223,55 @@ public sealed class VoiceFallbackService
 		}
 	}
 
-	private static void PatchByArity(Harmony harmony, Type dm, string name, int arity, string prefixName, ref string installed, ref string failed)
+	private static void PatchByArity(Harmony harmony, Type dm, string name, int arity, string patchName, ref string installed, ref string failed, bool postfix = false)
 	{
 		//IL_0058: Unknown result type (might be due to invalid IL or missing references)
 		//IL_005e: Expected Obj, but got Unknown
 		MethodInfo methodInfo = FindMethodByArity(dm, name, arity);
-		if (methodInfo == null)
+		if (methodInfo == null || (postfix && methodInfo.ReturnType != typeof(bool)))
 		{
 			failed = failed + name + ":" + arity + ":method_not_found ";
 		}
 		else
 		{
-			HarmonyMethod val = new HarmonyMethod(typeof(VoiceFallbackService).GetMethod(prefixName, BindingFlags.Static | BindingFlags.NonPublic));
-			harmony.Patch((MethodBase)methodInfo, val, (HarmonyMethod)null, (HarmonyMethod)null, (HarmonyMethod)null, (HarmonyMethod)null);
+			HarmonyMethod patch = new HarmonyMethod(typeof(VoiceFallbackService).GetMethod(patchName, BindingFlags.Static | BindingFlags.NonPublic));
+			harmony.Patch(methodInfo, prefix: postfix ? null : patch, postfix: postfix ? patch : null);
 			installed = installed + name + ":" + arity + " ";
 		}
 	}
 
-	private static void SayPrefix6(object __0, object __4)
+	private static void SayPostfix6(object __instance, object __0, object __4, bool __result)
 	{
-		Instance?.Consider(__0 as string, __4, isForce: false);
+		if (__result)
+		{
+			Instance?.OnNativeLine(__instance, __0 as string, __4, isForce: false);
+		}
 	}
 
-	private static void SayPrefix5(object __0, object __3)
+	private static void SayPostfix5(object __instance, object __0, object __3, bool __result)
 	{
-		Instance?.Consider(__0 as string, __3, isForce: false);
+		if (__result)
+		{
+			Instance?.OnNativeLine(__instance, __0 as string, __3, isForce: false);
+		}
 	}
 
-	private static void ForceSayPrefix(object __0)
+	private static void ForceSayPostfix(object __instance, object __0, bool __result)
 	{
-		Instance?.Consider(__0 as string, null, isForce: true);
+		if (__result)
+		{
+			Instance?.OnNativeLine(__instance, __0 as string, null, isForce: true);
+		}
+	}
+
+	private void OnNativeLine(object manager, string? text, object? lineId, bool isForce)
+	{
+		if (LlmGameBridge.CallingForceSay)
+		{
+			return;
+		}
+		DialogueBridge?.ObserveNativeDialogue(manager);
+		Consider(text, lineId, isForce);
 	}
 
 	private static bool PlayVoiceBySoundIdPrefix(object __0)
@@ -546,7 +563,7 @@ public sealed class VoiceFallbackService
 			}
 			else
 			{
-				if (!_speech.Settings.Enabled || !_speech.Settings.ServiceEnabled || DateTimeOffset.UtcNow.UtcTicks < Volatile.Read(ref _suppressUntilUtcTicks))
+				if (!_speech.Settings.Enabled || !_speech.Settings.ServiceEnabled)
 				{
 					return;
 				}

@@ -1476,9 +1476,12 @@ public sealed class LlmConfigurationController : IDisposable
 					}
 					try
 					{
-						OrdinaryChatOutput output = new OrdinaryChatOutput(Guid.NewGuid(), profile.ProfileId, revision, profile.ModelId, parsedReply.Text, receivedAtUtc, parsedReply.Speech, speechLanguage, speechEnabled && (_speech?.IsCurrentGeneration(speechGeneration) ?? false), parsedReply.SpeechText, parsedReply.SpeechDiagnostic);
+						OrdinaryChatOutput output = new OrdinaryChatOutput(Guid.NewGuid(), profile.ProfileId, revision, profile.ModelId, parsedReply.Text, receivedAtUtc, parsedReply.Speech, speechLanguage, speechEnabled && (_speech?.IsCurrentGeneration(speechGeneration) ?? false), parsedReply.SpeechText, parsedReply.SpeechDiagnostic)
+						{
+							IsProactive = true
+						};
 						_output.Publish(output);
-						_globalStatus = "她主动开口了；这条同样走气泡与 TTS 管线。";
+						_globalStatus = "主动回复已生成，等待气泡显示。";
 						SetGlobalStatus(_globalStatus);
 					}
 					catch (Exception ex)

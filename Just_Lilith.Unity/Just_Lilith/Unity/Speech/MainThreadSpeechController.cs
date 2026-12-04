@@ -18,7 +18,7 @@ namespace Just_Lilith.Unity.Speech;
 
 public sealed class MainThreadSpeechController
 {
-	private sealed record PendingSpeech(SpeechSynthesisRequest Request, DateTimeOffset CreatedAt, long Generation);
+	private sealed record PendingSpeech(SpeechSynthesisRequest Request, DateTimeOffset CreatedAt, long Generation, bool RequiresBubble);
 
 	private const int QueueLimit = 3;
 
@@ -58,10 +58,10 @@ public sealed class MainThreadSpeechController
 	/// <summary>当前这条回复的预取流水线（阶段 2）：生产者合成、主线程取就绪段播放。</summary>
 	private SpeechPipeline? _pipeline;
 
-	/// <summary>已经从队列取出、但这一帧还没能推上气泡的段（PresentSpeechChunk 失败要重试）。</summary>
+	/// <summary>这一帧准备播放的音频段。</summary>
 	private ReadyChunk? _pendingPresent;
 
-	/// <summary>下一条要呈现的段用第几个显示序号（0 起）。跳段时序号仍然连续，保证首段走 index=0 分支。</summary>
+	/// <summary>下一段音频的播放序号（从 0 起）。</summary>
 	private int _nextPresentIndex;
 
 	/// <summary>已经呈现过的最大源段号，用来校验段序、挡住重复/倒退的段。</summary>
@@ -80,11 +80,7 @@ public sealed class MainThreadSpeechController
 
 	private int _activeChunkIndex;
 
-	private bool _speechStartedReported;
-
-	private bool _talkStartedForChunk;
-
-	private readonly TalkActionDriver _talkAction;
+	private bool _requiresBubble;
 
 	/// <summary>整条消息复用的 TTS 客户端（阶段 1：连接复用，不再每段 new 一个 HttpClient）。</summary>
 	private LocalTtsClient? _ttsClient;
@@ -178,8 +174,27 @@ public sealed class MainThreadSpeechController
 	{
 		if (CanSpeak && !string.IsNullOrWhiteSpace(text))
 		{
-			Enqueue(new PendingSpeech(new SpeechSynthesisRequest(Guid.NewGuid(), text, language, new SpeechDirective()), DateTimeOffset.UtcNow, _generation));
+			Enqueue(new PendingSpeech(new SpeechSynthesisRequest(Guid.NewGuid(), text, language, new SpeechDirective()), DateTimeOffset.UtcNow, _generation, RequiresBubble: false));
 			_log.LogInfo((object)("module=VoiceFallback; event=queued; len=" + text.Length));
+		}
+	}
+
+	internal bool HasNativeVoice
+	{
+		get
+		{
+			if (_activeRequest != null && !_requiresBubble)
+			{
+				return true;
+			}
+			foreach (PendingSpeech pending in _pending)
+			{
+				if (!pending.RequiresBubble)
+				{
+					return true;
+				}
+			}
+			return false;
 		}
 	}
 
@@ -191,7 +206,7 @@ public sealed class MainThreadSpeechController
 		_log = log;
 		_service = service;
 		_logSpeechText = logSpeechText;
-		_talkAction = new TalkActionDriver(log);
+		_bridge.ReplyInterrupted += OnReplyInterrupted;
 	}
 
 	/// <summary>
@@ -265,7 +280,6 @@ public sealed class MainThreadSpeechController
 		{
 			return;
 		}
-		_talkAction.Tick(Time.unscaledTime);
 		if (Volatile.Read(ref _stopped) != 0)
 		{
 			ShutdownFromMainThread(applicationQuitting: false);
@@ -322,15 +336,9 @@ public sealed class MainThreadSpeechController
 			}
 		}
 		RefreshServiceState();
-		if (!CanSpeak && _activeRequest != null && !_speechStartedReported)
+		if (_activeRequest != null && (!CanSpeak || (_requiresBubble && !_bridge.OwnsReplyBubble(_activeMessageId))))
 		{
-			// 服务掉线或语音被关掉：把显示权交还桥，别让整条回复卡在“等语音”上。
-			_bridge.ReleaseSpeechManaged(_activeMessageId);
-			DisposePipeline();
-			_activeChunks = Array.Empty<string>();
-			_activeChunkIndex = 0;
-			_pendingPresent = null;
-			_activeRequest = null;
+			FinishSequence(aborted: true);
 		}
 		bool audioPlaying = IsAudioPlaying();
 		if (_audioWasPlaying && !audioPlaying)
@@ -356,109 +364,91 @@ public sealed class MainThreadSpeechController
 				}
 			}
 		}
-		OrdinaryChatOutput output;
-		while (_bridge.TryDequeueTtsText(out output))
+		if (_bridge.TryDequeueTtsText(out OrdinaryChatOutput? output) && output != null)
 		{
-			if (output.CreatedAt < _ignoreBefore)
+			QueueReplySpeech(output);
+		}
+		if (!CanSpeak && (!_loaded || !Settings.Enabled || !Settings.ServiceEnabled ||
+			(!_deferredEnable && _service.State.Phase != TtsServicePhase.Starting)))
+		{
+			while (_pending.TryDequeue(out PendingSpeech? unavailable))
 			{
-				ManualLogSource log = _log;
-				if (log != null)
-				{
-					log.LogInfo((object)("module=SpeechDiag; source=controller; event=dequeued_but_skipped; can_speak=" + (CanSpeak ? "1" : "0") + "; too_old=1; phase=" + _service.State.Phase));
-				}
-				_bridge.OnSpeechPlaybackSkipped(output.MessageId);
-				continue;
-			}
-			if (!CanSpeak)
-			{
-				if (output.SpeechDiagnostic == null && output.SpeechEnabled && output.SpeechLanguage == Settings.Language && _loaded && Settings.Enabled && Settings.ServiceEnabled && (_deferredEnable || _service.State.Phase == TtsServicePhase.Starting))
-				{
-					if (_deferredEnable)
-					{
-						StartDeferredService();
-					}
-					SpeechDirective speechDirective = SpeechReferenceSelection.Resolve(output.Speech, Settings);
-					SpeechDirective directive = (Settings.ReactionsEnabled ? speechDirective : speechDirective with
-					{
-						ReactionId = null
-					});
-					_bridge.MarkSpeechManaged(output.MessageId);
-					Enqueue(new PendingSpeech(new SpeechSynthesisRequest(output.MessageId, output.TtsText, output.SpeechLanguage, directive), output.CreatedAt, _generation));
-				}
-				else
-				{
-					ManualLogSource log2 = _log;
-					if (log2 != null)
-					{
-						log2.LogInfo((object)("module=SpeechDiag; source=controller; event=dequeued_but_skipped; can_speak=" + (CanSpeak ? "1" : "0") + "; too_old=0; phase=" + _service.State.Phase));
-					}
-					_bridge.OnSpeechPlaybackSkipped(output.MessageId);
-				}
-				continue;
-			}
-			ManualLogSource log3 = _log;
-			if (log3 != null)
-			{
-				log3.LogInfo((object)("module=SpeechDiag; source=controller; event=dequeued_ok; speech_enabled=" + (output.SpeechEnabled ? "1" : "0") + "; lang_match=" + ((output.SpeechLanguage == Settings.Language) ? "1" : "0") + "; diagnostic=" + (output.SpeechDiagnostic ?? "<null>") + "; tts_len=" + ((output.TtsText == null) ? (-1) : output.TtsText.Length)));
-			}
-			if (output.SpeechDiagnostic != null)
-			{
-				SetStatus("本轮语音未生成：" + output.SpeechDiagnostic + "；文字已保留。");
-				_bridge.OnSpeechPlaybackSkipped(output.MessageId);
-			}
-			else if (output.SpeechEnabled && output.SpeechLanguage == Settings.Language)
-			{
-				if (DateTimeOffset.UtcNow - output.CreatedAt > MaximumAge)
-				{
-					Expired("气泡等待已超过 45 秒");
-					_bridge.OnSpeechPlaybackSkipped(output.MessageId);
-					continue;
-				}
-				SpeechDirective speechDirective2 = SpeechReferenceSelection.Resolve(output.Speech, Settings);
-				SpeechDirective directive2 = (Settings.ReactionsEnabled ? speechDirective2 : speechDirective2 with
-				{
-					ReactionId = null
-				});
-				_bridge.MarkSpeechManaged(output.MessageId);
-				Enqueue(new PendingSpeech(new SpeechSynthesisRequest(output.MessageId, output.TtsText, output.SpeechLanguage, directive2), output.CreatedAt, _generation));
-			}
-			else if (output.SpeechEnabled)
-			{
-				_bridge.OnSpeechPlaybackSkipped(output.MessageId);
+				_bridge.OnReplySpeechFinished(unavailable.Request.RequestId, played: false);
 			}
 		}
 		if (_pipeline != null || IsAudioPlaying() || !CanSpeak)
 		{
 			return;
 		}
-		while (_pending.Count > 0)
+		while (_pending.TryDequeue(out PendingSpeech? pending))
 		{
-			PendingSpeech pendingSpeech = _pending.Dequeue();
-			if (pendingSpeech.Generation == _generation)
+			if (pending.Generation != _generation || (pending.RequiresBubble && !_bridge.OwnsReplyBubble(pending.Request.RequestId)))
 			{
-				if (!(DateTimeOffset.UtcNow - pendingSpeech.CreatedAt > MaximumAge))
-				{
-					BeginSequence(pendingSpeech.Request);
-					break;
-				}
+				continue;
+			}
+			if (DateTimeOffset.UtcNow - pending.CreatedAt > MaximumAge)
+			{
 				Expired("语音排队已超过 45 秒");
-				_bridge.ReleaseSpeechManaged(pendingSpeech.Request.RequestId);
+				_bridge.OnReplySpeechFinished(pending.Request.RequestId, played: false);
+				continue;
+			}
+			BeginSequence(pending);
+			break;
+		}
+	}
+
+	private void QueueReplySpeech(OrdinaryChatOutput output)
+	{
+		bool starting = _loaded && Settings.Enabled && Settings.ServiceEnabled &&
+			(_deferredEnable || _service.State.Phase == TtsServicePhase.Starting);
+		if (output.CreatedAt < _ignoreBefore || output.SpeechLanguage != Settings.Language || (!CanSpeak && !starting))
+		{
+			_bridge.OnReplySpeechFinished(output.MessageId, played: false);
+			return;
+		}
+		if (_deferredEnable)
+		{
+			StartDeferredService();
+		}
+		SpeechDirective directive = SpeechReferenceSelection.Resolve(output.Speech, Settings);
+		if (!Settings.ReactionsEnabled)
+		{
+			directive = directive with { ReactionId = null };
+		}
+		Enqueue(new PendingSpeech(new SpeechSynthesisRequest(output.MessageId, output.TtsText, output.SpeechLanguage, directive),
+			DateTimeOffset.UtcNow, _generation, RequiresBubble: true));
+	}
+
+	private void OnReplyInterrupted(Guid messageId)
+	{
+		if (_activeRequest != null && _requiresBubble && _activeMessageId == messageId)
+		{
+			FinishSequence(aborted: true);
+		}
+		// 清掉该次上屏关联的待播语音。恢复气泡时会重新提交整条朗读。
+		int count = _pending.Count;
+		for (int i = 0; i < count; i++)
+		{
+			PendingSpeech pending = _pending.Dequeue();
+			if (pending.Request.RequestId != messageId)
+			{
+				_pending.Enqueue(pending);
 			}
 		}
 	}
 
-	/// <summary>开始一条新回复：切片 → 建预取流水线（生产者立刻开始合成第 1 段）。</summary>
-	private void BeginSequence(SpeechSynthesisRequest request)
+	/// <summary>切片并启动预取流水线，气泡正文已由桥接层完整提交。</summary>
+	private void BeginSequence(PendingSpeech pending)
 	{
+		SpeechSynthesisRequest request = pending.Request;
 		_activeMessageId = request.RequestId;
 		_activeText = request.Text;
 		_activeRequest = request;
+		_requiresBubble = pending.RequiresBubble;
 		IReadOnlyList<string> chunks = SpeechSplitSynthesizer.Split(request.Text, FirstChunkMaxSpeakable);
-		_activeChunks = ((chunks.Count > 0) ? chunks : new string[1] { request.Text });
+		_activeChunks = chunks.Count > 0 ? chunks : new[] { request.Text };
 		LogSplitDiagnostics(request.Text, _activeChunks);
 		_activeChunkIndex = 0;
-		_speechStartedReported = false;
-		_talkStartedForChunk = false;
 		_pendingPresent = null;
 		_nextPresentIndex = 0;
 		_lastSourceIndex = -1;
@@ -470,7 +460,7 @@ public sealed class MainThreadSpeechController
 		_sequenceChunkCount = _activeChunks.Count;
 		DisposePipeline();
 		_pipeline = new SpeechPipeline(AcquireTtsClient(Settings.ServiceUrl), Settings.ServiceUrl, _activeChunks, request.Language, request.Directive, 1, _log, _lifetime.Token);
-		SetStatus("正在合成第 1/" + _activeChunks.Count + " 段" + LanguageName(request.Language) + "语音；文字会跟着语音逐段出现。");
+		SetStatus("正在合成第 1/" + _activeChunks.Count + " 段" + LanguageName(request.Language) + "语音。");
 	}
 
 	private static string LanguageName(SpeechLanguage language)
@@ -479,7 +469,7 @@ public sealed class MainThreadSpeechController
 	}
 
 	/// <summary>
-	/// 播放器空闲时推进这条回复：取一段就绪音频 → 起口型 → 推气泡文字 → 播放。
+	/// 播放器空闲时取一段就绪音频并播放。
 	/// 就绪队列空且生产者还在跑就等着，生产者跑完就收尾。
 	/// </summary>
 	private void UpdateSpeechSequence()
@@ -504,7 +494,7 @@ public sealed class MainThreadSpeechController
 		}
 		if (_pendingPresent != null)
 		{
-			PresentAndPlay(_pendingPresent);
+			PlayChunk(_pendingPresent);
 			return;
 		}
 		if (pipeline.IsFinished)
@@ -514,7 +504,7 @@ public sealed class MainThreadSpeechController
 			if (pipeline.TryTakeReady(out leftover) && leftover.Index > _lastSourceIndex)
 			{
 				_pendingPresent = leftover;
-				PresentAndPlay(leftover);
+				PlayChunk(leftover);
 				return;
 			}
 			FinishSequence(aborted: false);
@@ -529,28 +519,25 @@ public sealed class MainThreadSpeechController
 		}
 	}
 
-	/// <summary>把一段就绪音频推上气泡并播放。返回 false 表示这一帧还没能放进去（下一帧重试）。</summary>
-	private bool PresentAndPlay(ReadyChunk chunk)
+	private void PlayChunk(ReadyChunk chunk)
 	{
 		int count = Math.Max(1, _activeChunks.Count);
-		int displayIndex = _nextPresentIndex;
-		if (!_talkStartedForChunk)
+		int playbackIndex = _nextPresentIndex;
+		if (_requiresBubble && !_bridge.OwnsReplyBubble(_activeMessageId))
 		{
-			// 必须先起说话动画再推气泡：顺序反了游戏会结束对话、气泡被顶掉。
-			_talkAction.OnSpeechStarted(chunk.Text, (float)chunk.Wave.DurationSeconds);
-			_talkStartedForChunk = true;
-		}
-		float holdSeconds = (float)chunk.Wave.DurationSeconds + 15f;
-		if (!_bridge.PresentSpeechChunk(_activeMessageId, displayIndex, count, chunk.Text, holdSeconds))
-		{
-			return false;
+			FinishSequence(aborted: true);
+			return;
 		}
 		long gapMs = (long)Math.Round(Math.Max(0.0, (double)Time.unscaledTime - Math.Max(0.0, _playbackIdleSince)) * 1000.0);
-		_log.LogInfo("module=TTS; event=chunk_timing; index=" + (chunk.Index + 1) + "; synth_ms=" + chunk.SynthMs + "; audio_s=" + chunk.Wave.DurationSeconds.ToString("0.00") + "; gap_before_ms=" + gapMs + "; display_index=" + (displayIndex + 1) + "; total=" + count);
+		_log.LogInfo("module=TTS; event=chunk_timing; index=" + (chunk.Index + 1) + "; synth_ms=" + chunk.SynthMs + "; audio_s=" + chunk.Wave.DurationSeconds.ToString("0.00") + "; gap_before_ms=" + gapMs + "; playback_index=" + (playbackIndex + 1) + "; total=" + count);
 		_sequenceAudioSeconds += chunk.Wave.DurationSeconds;
 		try
 		{
 			Play(chunk.Wave);
+			if (_requiresBubble)
+			{
+				_bridge.OnReplySpeechChunkStarted(_activeMessageId, chunk.Wave.DurationSeconds);
+			}
 		}
 		catch (Exception error)
 		{
@@ -558,41 +545,25 @@ public sealed class MainThreadSpeechController
 			_pendingPresent = null;
 			Fail(error);
 			FinishSequence(aborted: true);
-			return false;
+			return;
 		}
 		_pendingPresent = null;
 		_lastSourceIndex = chunk.Index;
 		_activeChunkIndex = chunk.Index;
-		_nextPresentIndex = displayIndex + 1;
-		_talkStartedForChunk = false;
+		_nextPresentIndex = playbackIndex + 1;
 		_waitingStatusIndex = -1;
-		if (!_speechStartedReported)
-		{
-			_bridge.OnSpeechPlaybackStarted(_activeMessageId);
-			_speechStartedReported = true;
-		}
-		return true;
 	}
 
-	/// <summary>收掉这一条：结束口型、放掉音频、交还显示权、销毁流水线。</summary>
 	private void FinishSequence(bool aborted)
 	{
-		Guid messageId = _activeMessageId;
 		int failed = _pipeline?.Failed ?? 0;
-		if (_speechStartedReported)
-		{
-			_bridge.OnSpeechPlaybackFinished(messageId);
-		}
-		else
-		{
-			// 一段都没放出来：让桥按原逻辑把文字补显示，别把整条回复吞掉。
-			_bridge.OnSpeechPlaybackSkipped(messageId);
-		}
-		_talkAction.Finish();
 		ReleaseClip();
-		_bridge.ReleaseSpeechManaged(messageId);
+		if (_requiresBubble)
+		{
+			_bridge.OnReplySpeechFinished(_activeMessageId, played: _nextPresentIndex > 0);
+		}
 		LogSpeechSequenceDone(failed);
-		DisposePipeline();
+		DisposePipeline(inBackground: aborted);
 		_pendingPresent = null;
 		_nextPresentIndex = 0;
 		_lastSourceIndex = -1;
@@ -602,15 +573,14 @@ public sealed class MainThreadSpeechController
 		_activeChunkIndex = 0;
 		_activeRequest = null;
 		_activeText = null;
-		_speechStartedReported = false;
-		_talkStartedForChunk = false;
+		_requiresBubble = false;
 		if (!aborted)
 		{
 			SetStatus("播放完成；等待下一条已显示的气泡。");
 		}
 	}
 
-	private void DisposePipeline()
+	private void DisposePipeline(bool inBackground = false)
 	{
 		SpeechPipeline pipeline = _pipeline;
 		_pipeline = null;
@@ -618,6 +588,16 @@ public sealed class MainThreadSpeechController
 		{
 			return;
 		}
+		if (inBackground)
+		{
+			_ = Task.Run(() => ReleasePipeline(pipeline));
+			return;
+		}
+		ReleasePipeline(pipeline);
+	}
+
+	private void ReleasePipeline(SpeechPipeline pipeline)
+	{
 		try
 		{
 			pipeline.Dispose();
@@ -704,11 +684,10 @@ public sealed class MainThreadSpeechController
 
 	private void Enqueue(PendingSpeech next)
 	{
-		if (_pending.Count >= 3)
+		if (_pending.Count >= QueueLimit)
 		{
-			PendingSpeech pendingSpeech = _pending.Dequeue();
-			_bridge.ReleaseSpeechManaged(pendingSpeech.Request.RequestId);
-			_bridge.OnSpeechPlaybackSkipped(pendingSpeech.Request.RequestId);
+			PendingSpeech trimmed = _pending.Dequeue();
+			_bridge.OnReplySpeechFinished(trimmed.Request.RequestId, played: false);
 			_log.LogInfo((object)"module=TTS; event=backlog_trimmed; text_logged=false");
 		}
 		_pending.Enqueue(next);
@@ -859,10 +838,7 @@ public sealed class MainThreadSpeechController
 		_bridge.ClearPendingSpeech();
 		// 预取流水线必须跟着一起取消：否则生产者还会继续合成旧段，
 		// 旧段会冒到新回复后面。
-		DisposePipeline();
-		_pendingPresent = null;
-		_talkAction.Finish();
-		ReleaseClip();
+		FinishSequence(aborted: true);
 	}
 
 	private void ReleaseClip()
@@ -917,7 +893,6 @@ public sealed class MainThreadSpeechController
 
 	public void RequestStop()
 	{
-		_talkAction.Finish();
 		Task lastSave;
 		lock (_preferenceGate)
 		{
@@ -945,12 +920,12 @@ public sealed class MainThreadSpeechController
 			return;
 		}
 		_shutdown = true;
+		_bridge.ReplyInterrupted -= OnReplyInterrupted;
 		RequestStop();
 		_generation++;
 		_pending.Clear();
 		if (_activeMessageId != Guid.Empty)
 		{
-			_bridge.ReleaseSpeechManaged(_activeMessageId);
 			_activeMessageId = Guid.Empty;
 		}
 		_activeChunks = Array.Empty<string>();
