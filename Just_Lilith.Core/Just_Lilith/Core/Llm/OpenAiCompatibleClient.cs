@@ -130,7 +130,21 @@ public sealed class OpenAiCompatibleClient : IDisposable
 		return await SendCompletionAsync(settings, flag, dictionary, cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
 	}
 
-	public async Task<string> CompleteAsync(LlmProfileSettings settings, IReadOnlyList<ChatMessage> messages, string? systemPrompt = null, CancellationToken cancellationToken = default(CancellationToken), bool requireJsonObject = false, string? referenceContext = null, string? currentReferenceContext = null)
+	public Task<string> CompleteAsync(LlmProfileSettings settings, IReadOnlyList<ChatMessage> messages, string? systemPrompt = null, CancellationToken cancellationToken = default(CancellationToken), bool requireJsonObject = false, string? referenceContext = null, string? currentReferenceContext = null) =>
+		CompleteConversationAsync(settings, messages, systemPrompt, cancellationToken, requireJsonObject, referenceContext, currentReferenceContext);
+
+	public Task<string> CompleteWithImageAsync(LlmProfileSettings settings, IReadOnlyList<ChatMessage> messages,
+		byte[] jpeg, TimeSpan timeout, string? systemPrompt, CancellationToken cancellationToken,
+		bool requireJsonObject = false, string? referenceContext = null, string? currentReferenceContext = null)
+	{
+		ArgumentNullException.ThrowIfNull(jpeg);
+		return CompleteConversationAsync(settings, messages, systemPrompt, cancellationToken, requireJsonObject,
+			referenceContext, currentReferenceContext, jpeg, timeout);
+	}
+
+	private async Task<string> CompleteConversationAsync(LlmProfileSettings settings, IReadOnlyList<ChatMessage> messages,
+		string? systemPrompt, CancellationToken cancellationToken, bool requireJsonObject, string? referenceContext,
+		string? currentReferenceContext, byte[]? jpeg = null, TimeSpan? timeout = null)
 	{
 		if (string.IsNullOrWhiteSpace(settings.ModelId) || settings.ModelId.Length > 256 || settings.ModelId.Any(char.IsControl))
 		{
@@ -140,7 +154,7 @@ public sealed class OpenAiCompatibleClient : IDisposable
 		{
 			throw new LlmException("api_format", "请选择有效的 API 协议。");
 		}
-		if (messages == null || messages.Count == 0 || messages.Count > 64)
+		if (messages == null || messages.Count == 0 || messages.Count > (jpeg == null ? 64 : 63))
 		{
 			throw new LlmException("conversation_format", $"对话须包含 1 至 {64} 条按顺序排列的消息。");
 		}
@@ -148,7 +162,7 @@ public sealed class OpenAiCompatibleClient : IDisposable
 		{
 			throw new LlmException("system_prompt_length", $"系统提示词最多 {32768} 个字符。");
 		}
-		List<Dictionary<string, string>> list = new List<Dictionary<string, string>>(messages.Count);
+		var list = new List<Dictionary<string, object>>(messages.Count + 2);
 		long num = 0L;
 		for (int i = 0; i < messages.Count; i++)
 		{
@@ -173,7 +187,7 @@ public sealed class OpenAiCompatibleClient : IDisposable
 			{
 				throw new LlmException("context_length", $"对话上下文最多 {131072} 个字符，请裁剪较旧回合。");
 			}
-			list.Add(new Dictionary<string, string>
+			list.Add(new Dictionary<string, object>
 			{
 				["role"] = RoleName(chatMessage.Role),
 				["content"] = chatMessage.Content
@@ -187,8 +201,8 @@ public sealed class OpenAiCompatibleClient : IDisposable
 		if (!string.IsNullOrWhiteSpace(currentReferenceContext))
 		{
 			int last = list.Count - 1;
-			int target = lastRole == ChatRole.System && last > 0 && messages[last - 1].Role == ChatRole.User ? last - 1 : last;
-			string original = list[target]["content"];
+			int target = jpeg == null && lastRole == ChatRole.System && last > 0 && messages[last - 1].Role == ChatRole.User ? last - 1 : last;
+			string original = (string)list[target]["content"];
 			string heading = messages[target].Role == ChatRole.User ? "[本轮用户消息]" : "[本轮指令]";
 			string combined = currentReferenceContext + "\n\n" + heading + "\n" + original;
 			if (combined.Length > 65536 || num + combined.Length - original.Length > 131072)
@@ -199,7 +213,7 @@ public sealed class OpenAiCompatibleClient : IDisposable
 		}
 		if (!string.IsNullOrWhiteSpace(referenceContext))
 		{
-			list.Insert(0, new Dictionary<string, string>
+			list.Insert(0, new Dictionary<string, object>
 			{
 				["role"] = "user",
 				["content"] = referenceContext
@@ -207,6 +221,16 @@ public sealed class OpenAiCompatibleClient : IDisposable
 		}
 		ReasoningDecision reasoningDecision = ReasoningPolicy.Evaluate(settings.ModelId, settings.ReasoningMode, settings.CustomReasoningEffort);
 		bool flag = settings.ApiFormat == LlmApiFormat.Responses;
+		if (jpeg != null)
+		{
+			// 两种协议都要求图片作为用户内容发送。角色指令保留在原有的末尾消息。
+			int imageIndex = lastRole == ChatRole.System ? list.Count - 1 : list.Count;
+			list.Insert(imageIndex, new Dictionary<string, object>
+			{
+				["role"] = "user",
+				["content"] = ImageContent(jpeg, flag, "这是本轮提供的桌面画面。")
+			});
+		}
 		Dictionary<string, object> dictionary = new Dictionary<string, object>
 		{
 			["model"] = settings.ModelId,
@@ -239,7 +263,7 @@ public sealed class OpenAiCompatibleClient : IDisposable
 		{
 			if (!string.IsNullOrEmpty(systemPrompt))
 			{
-				list.Insert(0, new Dictionary<string, string>
+				list.Insert(0, new Dictionary<string, object>
 				{
 					["role"] = "system",
 					["content"] = systemPrompt
@@ -258,7 +282,7 @@ public sealed class OpenAiCompatibleClient : IDisposable
 				dictionary["reasoning_effort"] = reasoningDecision.Effort;
 			}
 		}
-		return await SendCompletionAsync(settings, flag, dictionary, cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
+		return await SendCompletionAsync(settings, flag, dictionary, cancellationToken, timeout).ConfigureAwait(continueOnCapturedContext: false);
 	}
 
 	/// <summary>
@@ -269,10 +293,6 @@ public sealed class OpenAiCompatibleClient : IDisposable
 	{
 		ArgumentNullException.ThrowIfNull(settings, "settings");
 		ArgumentNullException.ThrowIfNull(jpegBytes, "jpegBytes");
-		if (jpegBytes.Length == 0 || jpegBytes.Length > 4194304)
-		{
-			throw new LlmException("image_size", "截图大小不正确；本轮窥屏取消。");
-		}
 		if (string.IsNullOrWhiteSpace(settings.ModelId) || settings.ModelId.Length > 256 || settings.ModelId.Any(char.IsControl))
 		{
 			throw new LlmException("model_required", "窥屏用的视觉模型未配置。");
@@ -285,72 +305,44 @@ public sealed class OpenAiCompatibleClient : IDisposable
 		{
 			throw new LlmException("model_required", "窥屏用的视觉模型未配置。");
 		}
-		string text = "data:image/jpeg;base64," + Convert.ToBase64String(jpegBytes);
-		bool flag = settings.ApiFormat == LlmApiFormat.Responses;
-		Dictionary<string, object> dictionary = new Dictionary<string, object>
+		bool responses = settings.ApiFormat == LlmApiFormat.Responses;
+		var image = new Dictionary<string, object>
 		{
-			["model"] = settings.ModelId,
-			["stream"] = false
+			["role"] = "user",
+			["content"] = ImageContent(jpegBytes, responses, userPrompt)
 		};
-		if (flag)
+		var body = new Dictionary<string, object> { ["model"] = settings.ModelId, ["stream"] = false };
+		if (responses)
 		{
-			dictionary["input"] = new object[1]
-			{
-				new Dictionary<string, object>
-				{
-					["role"] = "user",
-					["content"] = new object[2]
-					{
-						new Dictionary<string, object>
-						{
-							["type"] = "input_text",
-							["text"] = userPrompt
-						},
-						new Dictionary<string, object>
-						{
-							["type"] = "input_image",
-							["image_url"] = text
-						}
-					}
-				}
-			};
-			dictionary["store"] = false;
-			if (!string.IsNullOrEmpty(systemPrompt))
-			{
-				dictionary["instructions"] = systemPrompt;
-			}
+			body["input"] = new[] { image };
+			body["store"] = false;
+			if (!string.IsNullOrEmpty(systemPrompt)) body["instructions"] = systemPrompt;
 		}
 		else
 		{
-			List<object> list = new List<object>();
+			var messages = new List<Dictionary<string, object>>();
 			if (!string.IsNullOrEmpty(systemPrompt))
 			{
-				list.Add(new Dictionary<string, object>
-				{
-					["role"] = "system",
-					["content"] = systemPrompt
-				});
+				messages.Add(new Dictionary<string, object> { ["role"] = "system", ["content"] = systemPrompt });
 			}
-			list.Add(new Dictionary<string, object>
-			{
-				["role"] = "user",
-				["content"] = new object[2]
-				{
-					new Dictionary<string, object>
-					{
-						["type"] = "text",
-						["text"] = userPrompt
-					},
-					new Dictionary<string, object>
-					{
-						["type"] = "image_url",
-						["image_url"] = new Dictionary<string, object> { ["url"] = text }
-					}
-				}
-			});
-			dictionary["messages"] = list;
+			messages.Add(image);
+			body["messages"] = messages;
 		}
-		return await SendCompletionAsync(settings, flag, dictionary, cancellationToken, timeout).ConfigureAwait(continueOnCapturedContext: false);
+		return await SendCompletionAsync(settings, responses, body, cancellationToken, timeout).ConfigureAwait(false);
+	}
+
+	private static object[] ImageContent(byte[] jpeg, bool responses, string prompt)
+	{
+		if (jpeg.Length == 0 || jpeg.Length > 4194304)
+		{
+			throw new LlmException("image_size", "截图大小不正确，本轮窥屏取消。");
+		}
+		string dataUrl = "data:image/jpeg;base64," + Convert.ToBase64String(jpeg);
+		return new object[]
+		{
+			new { type = responses ? "input_text" : "text", text = prompt },
+			responses ? (object)new { type = "input_image", image_url = dataUrl } : new { type = "image_url", image_url = new { url = dataUrl } }
+		};
 	}
 
 	private async Task<string> SendCompletionAsync(LlmProfileSettings settings, bool isResponses, Dictionary<string, object> body, CancellationToken cancellationToken, TimeSpan? timeout = null)

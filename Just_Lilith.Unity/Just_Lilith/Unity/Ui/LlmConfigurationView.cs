@@ -95,7 +95,7 @@ public sealed class LlmConfigurationView : MonoBehaviour
 
 		public int Order { get; set; }
 
-		public bool IsTop { get; set; }
+		public bool IsActive { get; set; }
 
 		public bool Dirty { get; set; }
 
@@ -143,7 +143,7 @@ public sealed class LlmConfigurationView : MonoBehaviour
 
 		public int Order { get; set; }
 
-		public bool IsTop { get; set; }
+		public bool IsActive { get; set; }
 
 		public bool Dirty { get; set; }
 
@@ -276,7 +276,7 @@ public sealed class LlmConfigurationView : MonoBehaviour
 
 	private string _lastGlobalStatus = "正在载入配置…";
 
-	private string _activeProfileSummary = "首位配置尚未完成。";
+	private string _activeProfileSummary = "生效配置尚未完成。";
 
 	private string _lastReply = "";
 
@@ -675,6 +675,7 @@ public sealed class LlmConfigurationView : MonoBehaviour
 				SetRowPosition(orCreateRow, i);
 				ApplyProfile(orCreateRow, llmProfileViewState, clearAllKeys);
 			}
+			_visibleProfileId = state.Profiles.FirstOrDefault(profile => profile.IsActive)?.ProfileId;
 			RefreshProfileVisibility();
 			_lastGlobalStatus = state.GlobalStatus;
 			_lastReply = state.Reply;
@@ -1051,7 +1052,7 @@ public sealed class LlmConfigurationView : MonoBehaviour
 		_settingsContent.anchoredPosition = Vector2.zero;
 		_settingsContent.sizeDelta = new Vector2(764f, 626f);
 		CreateText(_settingsContent, "Title", "模型 / API 配置", 18, TextAnchor.MiddleLeft, new Vector2(16f, -8f), new Vector2(420f, 30f), FontStyle.Bold);
-		CreateText(_settingsContent, "TitleHint", "点击标签查看配置，使用上移和下移调整优先级。", 12, TextAnchor.MiddleRight, new Vector2(436f, -8f), new Vector2(312f, 30f), FontStyle.Normal, Muted);
+		CreateText(_settingsContent, "TitleHint", "点击标签切换生效配置，设置会自动保存。", 12, TextAnchor.MiddleRight, new Vector2(436f, -8f), new Vector2(312f, 30f), FontStyle.Normal, Muted);
 		_activeSummary = CreateText(_settingsContent, "ActiveSummary", "当前生效：-", 13, TextAnchor.MiddleLeft, new Vector2(16f, -42f), new Vector2(732f, 20f), FontStyle.Normal, Muted);
 		_globalStatus = CreateText(_settingsContent, "GlobalStatus", "正在载入配置…", 12, TextAnchor.UpperLeft, new Vector2(16f, -590f), new Vector2(732f, 28f), FontStyle.Normal, Muted);
 		_globalStatus.horizontalOverflow = HorizontalWrapMode.Wrap;
@@ -1107,7 +1108,7 @@ public sealed class LlmConfigurationView : MonoBehaviour
 		}
 		Button button = CreateButton(_settingsContent, "ProfileSelector-" + profileId, profileId, new Vector2(16f, -66f), new Vector2(240f, 38f), delegate
 		{
-			SelectVisibleProfile(profileId);
+			_callbacks?.ActivateProfileRequested?.Invoke(profileId);
 		});
 		ProfileSelectorWidgets value2 = new ProfileSelectorWidgets(button, button.GetComponentInChildren<Text>());
 		_profileSelectors.Add(profileId, value2);
@@ -1122,11 +1123,11 @@ public sealed class LlmConfigurationView : MonoBehaviour
 		outline.effectColor = new Color(0.02f, 0.02f, 0.02f, 1f);
 		outline.effectDistance = new Vector2(1f, -1f);
 		Text title = CreateText(gameObject.transform, "Title", profileId, 16, TextAnchor.MiddleLeft, new Vector2(16f, -12f), new Vector2(552f, 28f), FontStyle.Bold);
-		Button moveUp = CreateButton(gameObject.transform, "MoveUp", "上移", new Vector2(600f, -14f), new Vector2(70f, 30f), delegate
+		Button moveUp = CreateButton(gameObject.transform, "MoveUp", "左移", new Vector2(600f, -14f), new Vector2(70f, 30f), delegate
 		{
 			_callbacks.MoveProfileRequested?.Invoke(profileId, -1);
 		});
-		Button moveDown = CreateButton(gameObject.transform, "MoveDown", "下移", new Vector2(676f, -14f), new Vector2(70f, 30f), delegate
+		Button moveDown = CreateButton(gameObject.transform, "MoveDown", "右移", new Vector2(676f, -14f), new Vector2(70f, 30f), delegate
 		{
 			_callbacks.MoveProfileRequested?.Invoke(profileId, 1);
 		});
@@ -1241,15 +1242,15 @@ public sealed class LlmConfigurationView : MonoBehaviour
 	[HideFromIl2Cpp]
 	private void ApplyProfile(ProfileWidgets row, LlmProfileViewState state, bool clearKey)
 	{
-		row.IsTop = state.IsTop;
+		row.IsActive = state.IsActive;
 		row.Dirty = state.Dirty;
-		row.RootImage.color = (state.Dirty ? DirtyRowBackground : (state.IsTop ? ActiveRowBackground : RowBackground));
+		row.RootImage.color = (state.Dirty ? DirtyRowBackground : (state.IsActive ? ActiveRowBackground : RowBackground));
 		row.Border.effectColor = (state.Dirty ? Warning : new Color(0.08f, 0.08f, 0.08f, 1f));
-		row.Title.text = (state.IsTop ? "● 当前  " : "○ 候选  ") + state.DisplayName + (state.Dirty ? "  [未保存]" : "");
+		row.Title.text = (state.IsActive ? "● 当前  " : "○ 候选  ") + state.DisplayName + (state.Dirty ? "  [未保存]" : "");
 		if (_profileSelectors.TryGetValue(row.ProfileId, out ProfileSelectorWidgets value))
 		{
 			value.DisplayName = state.DisplayName;
-			value.IsTop = state.IsTop;
+			value.IsActive = state.IsActive;
 			value.Dirty = state.Dirty;
 		}
 		row.Status.text = state.Status;
@@ -1293,15 +1294,6 @@ public sealed class LlmConfigurationView : MonoBehaviour
 		RefreshProfileVisibility();
 	}
 
-	private void SelectVisibleProfile(string profileId)
-	{
-		if (_rows.ContainsKey(profileId))
-		{
-			_visibleProfileId = profileId;
-			RefreshProfileVisibility();
-		}
-	}
-
 	private void RefreshProfileVisibility()
 	{
 		if (_visibleProfileId == null || !_rows.ContainsKey(_visibleProfileId))
@@ -1342,7 +1334,7 @@ public sealed class LlmConfigurationView : MonoBehaviour
 		{
 			bool flag = string.Equals(profileId, _visibleProfileId, StringComparison.Ordinal);
 			string text = (string.IsNullOrWhiteSpace(value.DisplayName) ? $"配置 {value.Order + 1}" : value.DisplayName);
-			value.Label.text = (flag ? "▶ " : "") + text + (value.IsTop ? " · 当前" : "") + (value.Dirty ? " *" : "");
+			value.Label.text = (flag ? "▶ " : "") + text + (value.IsActive ? " · 当前" : "") + (value.Dirty ? " *" : "");
 		}
 	}
 
@@ -3198,6 +3190,26 @@ public sealed class LlmConfigurationView : MonoBehaviour
 	internal void ModOpenWorldBook()
 	{
 		RunUiCallback("OpenWorldBook", OpenWorldBookFromLilith);
+	}
+
+	[HideFromIl2Cpp]
+	internal IReadOnlyList<LlmProfileSettings> ModSavedProfiles() =>
+		_callbacks?.SavedProfilesRequested?.Invoke() ?? Array.Empty<LlmProfileSettings>();
+
+	[HideFromIl2Cpp]
+	internal LlmProfileSettings? ModActiveProfile() => _callbacks?.ActiveProfileRequested?.Invoke();
+
+	[HideFromIl2Cpp]
+	internal void ModSetImageInput(string profileId, bool enabled, Action<string?> onDone)
+	{
+		if (_callbacks?.SetImageInputRequested is { } save)
+		{
+			save(profileId, enabled, onDone);
+		}
+		else
+		{
+			onDone("API 配置尚未就绪。");
+		}
 	}
 
 	[HideFromIl2Cpp]

@@ -42,7 +42,8 @@ public static class ProactivePromptsStore
 			}
 			ProactivePrompts sanitized = parsed.Validate();
 			if (sanitized.IdleInstruction.Contains("{duration}", StringComparison.Ordinal) ||
-				sanitized.ScreenCueInstruction.Contains("{duration}", StringComparison.Ordinal))
+				sanitized.ScreenCueInstruction.Contains("{duration}", StringComparison.Ordinal) ||
+				sanitized.ScreenNativeInstruction.Contains("{duration}", StringComparison.Ordinal))
 			{
 				diagnostic = "deprecated_duration_use_since_last_chat_or_idle";
 			}

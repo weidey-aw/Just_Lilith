@@ -9,7 +9,7 @@ public sealed class LlmProfileViewState
 
 	public string DisplayName { get; init; } = "";
 
-	public bool IsTop { get; init; }
+	public bool IsActive { get; init; }
 
 	public bool HasSavedApiKey { get; init; }
 

@@ -75,7 +75,7 @@ internal sealed class ProactiveChatService : IDisposable
 	private enum PeekChannel { Scheduled, Activity, Manual }
 
 	private sealed record PeekAttempt(long Id, PeekChannel Channel, ActivityCategory Activity,
-		bool Test, bool UsesQuota, DateTimeOffset CapturedAt, double Deadline, LlmProfileSettings Profile,
+		bool Test, bool UsesQuota, bool NativeImage, DateTimeOffset CapturedAt, double Deadline, LlmProfileSettings Profile,
 		CancellationTokenSource Cancellation, Task<(string? Description, string? Error)> Task);
 
 	private PeekAttempt? _peek;
@@ -142,7 +142,7 @@ internal sealed class ProactiveChatService : IDisposable
 			Log("module=Proactive; state=prompts_diagnostic; reason=" + promptsDiagnostic + "; path_preserved=true");
 		}
 		Log("module=Proactive; state=prompts; path=" + _promptsPath + "; shapes=" + ((_prompts.TopicShapes == null) ? 0 : _prompts.TopicShapes.Count));
-		Log("module=Proactive; state=ready; enabled=" + Bool(_settings.Enabled) + "; target_s=" + _settings.TargetIntervalSeconds + "; period_s=" + _settings.CheckPeriodSeconds + "; cap=" + _settings.MaxPerUserMessage + "; increment=" + InterestModel.DescribeIncrement(InterestModel.SolveIncrement(_settings.TargetIntervalSeconds, _settings.MaxPerUserMessage, _settings.CheckPeriodSeconds)) + "; peek=" + Bool(_settings.Sources.Screen && !string.IsNullOrWhiteSpace(_settings.VisionProfileId)) + "; scene_memory=" + _sceneMemory.Count);
+		Log("module=Proactive; state=ready; enabled=" + Bool(_settings.Enabled) + "; target_s=" + _settings.TargetIntervalSeconds + "; period_s=" + _settings.CheckPeriodSeconds + "; cap=" + _settings.MaxPerUserMessage + "; increment=" + InterestModel.DescribeIncrement(InterestModel.SolveIncrement(_settings.TargetIntervalSeconds, _settings.MaxPerUserMessage, _settings.CheckPeriodSeconds)) + "; peek=" + Bool(_settings.Sources.Screen && GetPeekProfile(_settings) != null) + "; scene_memory=" + _sceneMemory.Count);
 		if (_settings.Enabled && _settings.Sources.Screen)
 		{
 			LogPrivacyNotice();
@@ -157,7 +157,7 @@ internal sealed class ProactiveChatService : IDisposable
 			return;
 		}
 		_privacyNoticeLogged = true;
-		Log("module=Proactive; state=privacy_notice; screen_capture=on; detail=抽中窥屏时会截取一次桌面画面并只发送给你配置的视觉模型；截图不落盘、不进日志、不进记忆，只保留一段文字描述");
+		Log("module=Proactive; state=privacy_notice; screen_capture=on; detail=抽中窥屏时会截取一次桌面画面并只发送给当前所选的对话模型或旁白模型；截图不落盘、不进日志、不进记忆；旁白转述模式可保留文字描述");
 	}
 
 	/// <summary>每帧由 view 调用，内部按 checkPeriodSeconds 节流。</summary>
@@ -236,7 +236,7 @@ internal sealed class ProactiveChatService : IDisposable
 		ProactiveContextProbe.ProbeResult probe = _probe.Probe();
 		UpdateActivity(probe.Activity, utc, now);
 		string gate = EvaluateGate(probe);
-		LlmProfileSettings? vision = _controller.GetVisionProfile(settings.VisionProfileId);
+		LlmProfileSettings? vision = GetPeekProfile(settings);
 		string denial = PeekDenial(settings, vision, PeekChannel.Scheduled, utc);
 		_peekAvailability = denial.Length != 0 ? DescribePeekDenial(denial) :
 			(gate.Length == 0 ? "自动窥屏可用" : "等待：" + DescribePeekDenial(gate));
@@ -245,7 +245,12 @@ internal sealed class ProactiveChatService : IDisposable
 			LogEvent("waiting", "-", reason: gate);
 			return;
 		}
-		if (_staged.TryTake(utc, out AmbientCue? staged) && staged != null)
+		if (_controller.NativeScreenProfile != null)
+		{
+			// 暂存的旁白只适用于发起时的转述模式。
+			_staged.Clear();
+		}
+		else if (_staged.TryTake(utc, out AmbientCue? staged) && staged != null)
 		{
 			Deliver(staged, settings, test: false, staged: true, usesQuota: false);
 			return;
@@ -376,10 +381,17 @@ internal sealed class ProactiveChatService : IDisposable
 		return ProactiveGenerator.CreateCue(settings, AmbientCueSource.IdleChat, nowUtc, IdleSeconds(probe));
 	}
 
+	private LlmProfileSettings? GetPeekProfile(ProactiveSettings settings)
+	{
+		LlmProfileSettings? native = _controller.NativeScreenProfile;
+		return native == null ? _controller.GetVisionProfile(settings.VisionProfileId) :
+			native.IsConfigured ? native : null;
+	}
+
 	private string PeekDenial(ProactiveSettings settings, LlmProfileSettings? profile, PeekChannel channel, DateTimeOffset now)
 	{
 		if (!settings.Sources.Screen) return "source_off";
-		if (profile == null) return "vision_unconfigured";
+		if (profile == null) return _controller.NativeScreenProfile == null ? "vision_unconfigured" : "native_unconfigured";
 		if (_peek != null) return "peeking";
 		if (channel == PeekChannel.Manual)
 		{
@@ -412,6 +424,7 @@ internal sealed class ProactiveChatService : IDisposable
 		string label = code switch
 		{
 			"source_off" => "窥屏开关已关闭",
+			"native_unconfigured" => "请先保存当前聊天 API 配置的地址、密钥和模型",
 			"vision_unconfigured" => "请在模型/API 中保存视觉模型、地址与密钥，再选择该配置",
 			"vision_configuration" => "视觉配置无法使用，请检查地址、模型、协议和密钥，也可手动重试",
 			"daily_cap" => "自动窥屏已达当天上限（本地零点重置）",
@@ -425,6 +438,10 @@ internal sealed class ProactiveChatService : IDisposable
 			"capture_timeout" => "截图耗时过长",
 			"capture_black_frame" => "未取得可用的桌面画面",
 			"network_error" => "连接视觉服务失败",
+			"image_input_rejected" => "模型或接口拒绝了图像请求，请确认当前配置支持图片输入",
+			"generate_failed" or "publish_failed" => "识图回复生成或投递失败",
+			"busy" => "当前对话模型正在忙碌",
+			"vision_changed" => "识图配置已变化",
 			"peek_empty" or "empty_reply" => "视觉模型未返回画面描述",
 			"chat_focused" => "聊天输入框有焦点",
 			"generating" or "conversation_active" or "speech_active" => "当前对话正在进行",
@@ -449,6 +466,7 @@ internal sealed class ProactiveChatService : IDisposable
 	private void BeginPeek(PeekChannel channel, LlmProfileSettings profile, ActivityCategory activity, DateTimeOffset utc, bool test, bool usesQuota)
 	{
 		long id = ++_nextPeekId;
+		bool native = profile == _controller.NativeScreenProfile;
 		int timeout = _settings.VisionTimeoutSeconds;
 		_lastPeekResult = $"{utc.ToLocalTime():HH:mm:ss} · {profile.DisplayName} / {profile.ModelId} · 正在窥屏";
 		ShowThinkingSafe();
@@ -462,10 +480,33 @@ internal sealed class ProactiveChatService : IDisposable
 				return;
 			}
 			var cancellation = new CancellationTokenSource();
-			var task = _controller.TranscribeScreenAsync(capture.Jpeg!, profile, timeout, cancellation.Token);
-			_peek = new PeekAttempt(id, channel, activity, test, usesQuota, utc,
+			Task<(string? Description, string? Error)> task;
+			if (native)
+			{
+				var completion = new TaskCompletionSource<(string?, string?)>(TaskCreationOptions.RunContinuationsAsynchronously);
+				var cue = ProactiveGenerator.CreateCue(_settings, AmbientCueSource.Screen, utc, IdleSeconds(_probe.Probe())) with
+				{
+					SceneMemory = BuildSceneReference(_settings, _sceneMemory)
+				};
+				try
+				{
+					_controller.SendNativeScreenReply(cue, profile, capture.Jpeg!, timeout,
+						error => completion.TrySetResult((null, error)), cancellation.Token);
+				}
+				catch
+				{
+					cancellation.Dispose();
+					throw;
+				}
+				task = completion.Task;
+			}
+			else
+			{
+				task = _controller.TranscribeScreenAsync(capture.Jpeg!, profile, timeout, cancellation.Token);
+			}
+			_peek = new PeekAttempt(id, channel, activity, test, usesQuota, native, utc,
 				Time.unscaledTimeAsDouble + timeout + 5, profile, cancellation, task);
-			LogEvent("peek", "screen", extra: $"; attempt_id={id}; channel={channel}; capture_ms={capture.ElapsedMs}; timeout_s={timeout}");
+			LogEvent("peek", "screen", extra: $"; attempt_id={id}; channel={channel}; native_image={Bool(native)}; capture_ms={capture.ElapsedMs}; timeout_s={timeout}");
 		}
 		catch (Exception error)
 		{
@@ -480,6 +521,11 @@ internal sealed class ProactiveChatService : IDisposable
 		{
 			return;
 		}
+		if (attempt.NativeImage != (_controller.NativeScreenProfile != null))
+		{
+			CancelPeek("vision_changed");
+			return;
+		}
 		if (!attempt.Task.IsCompleted)
 		{
 			if (now >= attempt.Deadline)
@@ -489,7 +535,7 @@ internal sealed class ProactiveChatService : IDisposable
 			}
 			return;
 		}
-		if (attempt.Profile != _controller.GetVisionProfile(_settings.VisionProfileId))
+		if (attempt.Profile != GetPeekProfile(_settings))
 		{
 			CancelPeek("vision_changed");
 			return;
@@ -498,7 +544,7 @@ internal sealed class ProactiveChatService : IDisposable
 		attempt.Cancellation.Dispose();
 		EndThinkingSafe();
 		(string? description, string? error) = attempt.Task.GetAwaiter().GetResult();
-		if (description == null)
+		if (error != null || (!attempt.NativeImage && description == null))
 		{
 			PeekFailed(attempt.Id, attempt.Channel, attempt.Profile, attempt.CapturedAt, error ?? "peek_empty");
 			return;
@@ -523,10 +569,16 @@ internal sealed class ProactiveChatService : IDisposable
 		}
 		string scheduledDenial = PeekDenial(_settings, attempt.Profile, PeekChannel.Scheduled, utc);
 		_peekAvailability = scheduledDenial.Length == 0 ? "自动窥屏可用" : DescribePeekDenial(scheduledDenial);
-		ReportPeek(attempt.Id, attempt.Channel, attempt.Profile, attempt.CapturedAt, "视觉转述成功", "ok");
+		ReportPeek(attempt.Id, attempt.Channel, attempt.Profile, attempt.CapturedAt, attempt.NativeImage ? "原生识图回复已生成" : "视觉转述成功", "ok");
+		if (attempt.NativeImage)
+		{
+			_lastProactiveAt = now;
+			if (attempt.UsesQuota) CommitDecision();
+			return;
+		}
 		ProactiveSettings settings = _settings;
-		AmbientCue cue = ProactiveGenerator.CreateCue(settings, AmbientCueSource.Screen, attempt.CapturedAt, null, description);
-		_sceneMemory = SceneMemoryStore.Append(_sceneMemoryPath, _sceneMemory, description, attempt.CapturedAt, settings.SceneMemoryLimit, settings.SceneMemoryDays);
+		AmbientCue cue = ProactiveGenerator.CreateCue(settings, AmbientCueSource.Screen, attempt.CapturedAt, null, description!);
+		_sceneMemory = SceneMemoryStore.Append(_sceneMemoryPath, _sceneMemory, description!, attempt.CapturedAt, settings.SceneMemoryLimit, settings.SceneMemoryDays);
 		if (cue.IsExpired(utc))
 		{
 			LogEvent("skipped", "screen", reason: "peek_cue_expired", extra: $"; attempt_id={attempt.Id}");
@@ -545,6 +597,11 @@ internal sealed class ProactiveChatService : IDisposable
 
 	private void PeekFailed(long id, PeekChannel channel, LlmProfileSettings profile, DateTimeOffset started, string reason)
 	{
+		if (reason is "cancelled" or "busy" or "vision_changed")
+		{
+			ReportPeek(id, channel, profile, started, "已取消", reason);
+			return;
+		}
 		if (profile != _failedProfile)
 		{
 			_failedProfile = profile;
@@ -555,7 +612,7 @@ internal sealed class ProactiveChatService : IDisposable
 		{
 			_visionConfigurationError = reason;
 		}
-		else if (reason != "cancelled")
+		else
 		{
 			_peekFailureCount = Math.Min(_peekFailureCount + 1, 4);
 			_retryVisionAt = DateTimeOffset.UtcNow.AddSeconds(_peekFailureCount switch { 1 => 30, 2 => 60, _ => 300 });
@@ -591,7 +648,7 @@ internal sealed class ProactiveChatService : IDisposable
 
 	internal string PeekStatus => !_settings.Enabled ? "主动对话未开启" :
 		!_settings.Sources.Screen ? "窥屏开关已关闭" :
-		(_peek != null ? "正在等待视觉转述" : _peekAvailability) + "\n上次：" + _lastPeekResult;
+		(_peek is { } attempt ? (attempt.NativeImage ? "正在等待对话模型识图回复" : "正在等待视觉转述") : _peekAvailability) + "\n上次：" + _lastPeekResult;
 
 	internal string RequestTestPeek()
 	{
@@ -600,7 +657,7 @@ internal sealed class ProactiveChatService : IDisposable
 		ProactiveSettings settings = _settings;
 		if (!settings.Enabled) return "请先打开主动对话";
 		DateTimeOffset utc = DateTimeOffset.UtcNow;
-		LlmProfileSettings? vision = _controller.GetVisionProfile(settings.VisionProfileId);
+		LlmProfileSettings? vision = GetPeekProfile(settings);
 		string denial = PeekDenial(settings, vision, PeekChannel.Manual, utc);
 		if (denial.Length != 0) return DescribePeekDenial(denial);
 		var probe = _probe.Probe();
@@ -633,8 +690,7 @@ internal sealed class ProactiveChatService : IDisposable
 			var currentProbe = _probe.Probe();
 			var earlierScenes = cue.Source == AmbientCueSource.Screen ?
 				_sceneMemory.Where(entry => entry.AtUtc < cue.CreatedAt).ToArray() : _sceneMemory;
-			string? sceneMemory = SceneMemoryStore.BuildReference(earlierScenes, Math.Min(settings.SceneMemoryLimit, settings.SceneMemoryInjectCount),
-				settings.SceneMemoryDays, DateTimeOffset.Now);
+			string? sceneMemory = BuildSceneReference(settings, earlierScenes);
 			_controller.SendProactive(cue with { IdleSeconds = IdleSeconds(currentProbe), SceneMemory = sceneMemory }, ok =>
 			{
 				_generating = false;
@@ -657,6 +713,10 @@ internal sealed class ProactiveChatService : IDisposable
 			LogEvent("skipped", tag, reason: "send_failed; code=" + error.GetType().Name);
 		}
 	}
+
+	private static string? BuildSceneReference(ProactiveSettings settings, IReadOnlyList<SceneMemoryEntry> scenes) =>
+		SceneMemoryStore.BuildReference(scenes, Math.Min(settings.SceneMemoryLimit, settings.SceneMemoryInjectCount),
+			settings.SceneMemoryDays, DateTimeOffset.Now);
 
 	private string EvaluateGate(ProactiveContextProbe.ProbeResult probe)
 	{
@@ -743,7 +803,7 @@ internal sealed class ProactiveChatService : IDisposable
 		{
 			Log("module=Proactive; state=screen_capture_off; detail=已停止截屏；已存在的场景记忆保留，可用 sceneMemoryLimit=0 清空");
 		}
-		Log("module=Proactive; state=settings_reloaded; enabled=" + Bool(reloaded.Enabled) + "; target_s=" + reloaded.TargetIntervalSeconds + "; period_s=" + reloaded.CheckPeriodSeconds + "; cap=" + reloaded.MaxPerUserMessage + "; test_mode=" + Bool(reloaded.TestMode.Enabled) + "; peek=" + Bool(reloaded.Sources.Screen && !string.IsNullOrWhiteSpace(reloaded.VisionProfileId)) + ((diagnostic != null) ? ("; reason=" + diagnostic) : ""));
+		Log("module=Proactive; state=settings_reloaded; enabled=" + Bool(reloaded.Enabled) + "; target_s=" + reloaded.TargetIntervalSeconds + "; period_s=" + reloaded.CheckPeriodSeconds + "; cap=" + reloaded.MaxPerUserMessage + "; test_mode=" + Bool(reloaded.TestMode.Enabled) + "; peek=" + Bool(reloaded.Sources.Screen && GetPeekProfile(reloaded) != null) + ((diagnostic != null) ? ("; reason=" + diagnostic) : ""));
 	}
 
 	private DateTime ReadStamp()

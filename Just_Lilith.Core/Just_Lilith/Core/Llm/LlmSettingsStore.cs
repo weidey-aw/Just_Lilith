@@ -137,6 +137,7 @@ public sealed class LlmSettingsStore
 				Revision = revision,
 				Profiles = array
 			};
+			llmSettings = llmSettings with { ActiveProfileId = llmSettings.ActiveProfile.ProfileId };
 			Validate(llmSettings);
 			WriteAtomic(llmSettings);
 			return Clone(llmSettings);

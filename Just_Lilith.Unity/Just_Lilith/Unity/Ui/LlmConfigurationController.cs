@@ -85,6 +85,7 @@ public sealed class LlmConfigurationController : IDisposable
 	private CancellationTokenSource? _chatCancellation;
 
 	private LlmSettings _settings = LlmSettings.CreateDefault();
+	private bool _settingsLoaded;
 
 	private bool _connectionBusy;
 
@@ -382,6 +383,10 @@ public sealed class LlmConfigurationController : IDisposable
 		_view.Initialize(new LlmConfigurationCallbacks
 		{
 			SaveProfileRequested = SaveProfile,
+			SavedProfilesRequested = () => _settingsLoaded ? _settings.Profiles : Array.Empty<LlmProfileSettings>(),
+			SetImageInputRequested = SetImageInput,
+			ActiveProfileRequested = () => _settingsLoaded ? _settings.ActiveProfile : null,
+			ActivateProfileRequested = ActivateProfile,
 			RefreshProfileRequested = RefreshProfile,
 			CancelConnectionRequested = CancelConnection,
 			MoveProfileRequested = MoveProfile,
@@ -445,6 +450,7 @@ public sealed class LlmConfigurationController : IDisposable
 			await OnUi(delegate
 			{
 				_settings = loaded;
+				_settingsLoaded = true;
 				_globalStatus = (loaded.Profiles.Any((LlmProfileSettings p) => p.HasApiKey) ? "已载入三套配置；模型列表尚未刷新。启动时未联网。" : "请在三套配置中填写 URL 与 API Key，再逐行保存并检测模型。");
 				if (promptError != null)
 				{
@@ -488,6 +494,50 @@ public sealed class LlmConfigurationController : IDisposable
 				UpdateBusy();
 			}).ConfigureAwait(continueOnCapturedContext: false);
 		}
+	}
+
+	private void SetImageInput(string profileId, bool enabled, Action<string?> onDone)
+	{
+		if (_connectionBusy || _chatBusy || Volatile.Read(ref _stopped) != 0)
+		{
+			onDone("请等待当前对话或 API 配置操作结束。");
+			return;
+		}
+		LlmProfileSettings profile = _settings.ActiveProfile;
+		if (profile.ProfileId != profileId || !_settingsLoaded)
+		{
+			onDone("当前 API 配置已变化或尚未载入，请重试。");
+			return;
+		}
+		_connectionBusy = true;
+		UpdateBusy();
+		_ = SaveImageInputAsync(ReplaceProfile(_settings, profile with { SupportsImageInput = enabled }), onDone);
+	}
+
+	private async Task SaveImageInputAsync(LlmSettings proposed, Action<string?> onDone)
+	{
+		LlmSettings? saved = null;
+		string? error = null;
+		try
+		{
+			saved = await Task.Run(() => _store.Save(proposed), _lifetime.Token).ConfigureAwait(false);
+		}
+		catch (LlmException failure)
+		{
+			error = failure.Message;
+		}
+		catch (Exception failure)
+		{
+			_log.LogWarning("module=LLM; event=image_input_save_failed; code=" + failure.GetType().Name);
+			error = "无法保存识图设置，请检查配置文件后重试。";
+		}
+		await OnUi(() =>
+		{
+			if (saved != null) _settings = saved;
+			_connectionBusy = false;
+			UpdateBusy();
+			onDone(error);
+		}).ConfigureAwait(false);
 	}
 
 	private void SaveProfile(LlmProfileDraft rawDraft)
@@ -683,6 +733,16 @@ public sealed class LlmConfigurationController : IDisposable
 		}).ConfigureAwait(continueOnCapturedContext: false);
 	}
 
+	private void ActivateProfile(string profileId)
+	{
+		if (!_settingsLoaded || _connectionBusy || _chatBusy || Volatile.Read(ref _stopped) != 0 ||
+			_settings.ActiveProfile.ProfileId == profileId || !TryFindProfile(profileId, out var profile))
+		{
+			return;
+		}
+		SaveProfileSelection(_settings with { ActiveProfileId = profile.ProfileId }, profileId, switching: true);
+	}
+
 	private void MoveProfile(string profileId, int delta)
 	{
 		bool flag = _connectionBusy || _chatBusy || Volatile.Read(ref _stopped) != 0;
@@ -697,7 +757,7 @@ public sealed class LlmConfigurationController : IDisposable
 		}
 		if (_dirty.Count != 0)
 		{
-			SetGlobalStatus("调整优先级前，请先保存所有已修改的配置行。");
+			SetGlobalStatus("调整配置顺序前，请先保存所有已修改的配置。");
 			return;
 		}
 		int num = Array.FindIndex(_settings.Profiles, (LlmProfileSettings p) => p.ProfileId == profileId);
@@ -711,20 +771,21 @@ public sealed class LlmConfigurationController : IDisposable
 			LlmProfileSettings llmProfileSettings2 = array[num];
 			reference = llmProfileSettings;
 			reference2 = llmProfileSettings2;
-			LlmSettings proposed = _settings with
-			{
-				Profiles = array
-			};
-			_connectionBusy = true;
-			_busyProfileId = profileId;
-			_connectionCancellation = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
-			UpdateBusy();
-			SetGlobalStatus("正在保存配置优先级…");
-			MoveAsync(proposed, _connectionCancellation);
+			SaveProfileSelection(_settings with { Profiles = array, ActiveProfileId = _settings.ActiveProfile.ProfileId }, profileId, switching: false);
 		}
 	}
 
-	private async Task MoveAsync(LlmSettings proposed, CancellationTokenSource operation)
+	private void SaveProfileSelection(LlmSettings proposed, string profileId, bool switching)
+	{
+		_connectionBusy = true;
+		_busyProfileId = profileId;
+		_connectionCancellation = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+		UpdateBusy();
+		SetGlobalStatus(switching ? "正在切换生效的 API 配置…" : "正在保存配置顺序…");
+		_ = SaveProfileSelectionAsync(proposed, _connectionCancellation, switching);
+	}
+
+	private async Task SaveProfileSelectionAsync(LlmSettings proposed, CancellationTokenSource operation, bool switching)
 	{
 		try
 		{
@@ -736,28 +797,21 @@ public sealed class LlmConfigurationController : IDisposable
 			await OnUi(delegate
 			{
 				_settings = saved;
-				_globalStatus = "优先级已保存；普通聊天严格使用最上方配置，不自动改用其他地址。";
+				_globalStatus = switching ? $"已切换到 {saved.ActiveProfile.DisplayName}" : "配置顺序已保存。";
 				PresentAll(clearAllKeys: false);
-				ManualLogSource log = _log;
-				BepInExInfoLogInterpolatedStringHandler bepInExInfoLogInterpolatedStringHandler = new BepInExInfoLogInterpolatedStringHandler(48, 1, out var isEnabled);
-				if (isEnabled)
-				{
-					bepInExInfoLogInterpolatedStringHandler.AppendLiteral("module=LLM; event=profile_order_saved; revision=");
-					bepInExInfoLogInterpolatedStringHandler.AppendFormatted(saved.Revision);
-				}
-				log.LogInfo(bepInExInfoLogInterpolatedStringHandler);
+				_log.LogInfo($"module=LLM; event=profile_selection_saved; profile={SafeProfile(saved.ActiveProfile.ProfileId)}; revision={saved.Revision}");
 			}).ConfigureAwait(continueOnCapturedContext: false);
 		}
 		catch (OperationCanceledException)
 		{
 			await OnUi(delegate
 			{
-				SetGlobalStatus("优先级调整已取消。");
+				SetGlobalStatus("配置操作已取消。");
 			}).ConfigureAwait(continueOnCapturedContext: false);
 		}
 		catch (Exception error)
 		{
-			await Report(error, "保存优先级", null).ConfigureAwait(continueOnCapturedContext: false);
+			await Report(error, switching ? "切换 API 配置" : "保存配置顺序", null).ConfigureAwait(continueOnCapturedContext: false);
 		}
 		finally
 		{
@@ -835,12 +889,12 @@ public sealed class LlmConfigurationController : IDisposable
 		LlmProfileSettings activeProfile = _settings.ActiveProfile;
 		if (_dirty.Contains(activeProfile.ProfileId))
 		{
-			SetGlobalStatus("最上方配置有未保存修改；请先保存后再发送。");
+			SetGlobalStatus("当前配置有未保存修改；请先保存后再发送。");
 			return;
 		}
 		if (!activeProfile.IsConfigured)
 		{
-			SetGlobalStatus("请先完成并保存最上方配置、API Key 与模型。");
+			SetGlobalStatus("请先完成并保存当前配置、API Key 与模型。");
 			return;
 		}
 		if (string.IsNullOrWhiteSpace(input))
@@ -873,7 +927,7 @@ public sealed class LlmConfigurationController : IDisposable
 		}
 		UpdateBusy();
 		_thinking?.ShowThinking();
-		SetGlobalStatus("正在请求最上方的已保存配置；系统提示词和近期会话由后台载入。");
+		SetGlobalStatus("正在请求当前已保存的配置；系统提示词和近期会话由后台载入。");
 		SpeechLanguage speechLanguage = _speech?.Settings.Language ?? SpeechLanguage.Chinese;
 		bool speechEnabled = _speech?.CanSpeak ?? false;
 		long speechGeneration = _speech?.Generation ?? 0;
@@ -1318,7 +1372,7 @@ public sealed class LlmConfigurationController : IDisposable
 		{
 			ProfileId = profileId,
 			DisplayName = llmProfileSettings.DisplayName,
-			IsTop = (_settings.Profiles[0].ProfileId == profileId),
+			IsActive = (_settings.ActiveProfile.ProfileId == profileId),
 			HasSavedApiKey = llmProfileSettings.HasApiKey,
 			BaseUrl = llmProfileDraft.BaseUrl,
 			Protocol = llmProfileDraft.Protocol,
@@ -1404,33 +1458,46 @@ public sealed class LlmConfigurationController : IDisposable
 	/// 失败只记日志（<c>module=Proactive; event=skipped</c>），不弹窗、不写 UI 错误。
 	/// <paramref name="onDone"/> 在主线程处理结果。
 	/// </summary>
-	internal void SendProactive(AmbientCue cue, Action<bool> onDone, string? sourceTag = null)
+	internal void SendProactive(AmbientCue cue, Action<bool> onDone, string? sourceTag = null) =>
+		StartProactive(cue, error => onDone(error == null), sourceTag);
+
+	internal void SendNativeScreenReply(AmbientCue cue, LlmProfileSettings expectedProfile, byte[] jpeg, int timeoutSeconds,
+		Action<string?> onDone, CancellationToken token) =>
+		StartProactive(cue, onDone, "screen(native)", expectedProfile, jpeg, TimeSpan.FromSeconds(timeoutSeconds), token);
+
+	private void StartProactive(AmbientCue cue, Action<string?> onDone, string? sourceTag, LlmProfileSettings? expectedProfile = null,
+		byte[]? jpeg = null, TimeSpan? timeout = null, CancellationToken token = default)
 	{
 		if (Volatile.Read(ref _stopped) != 0 || _chatBusy || _connectionBusy)
 		{
 			LogProactiveSkipped("busy");
-			Complete(onDone, false);
+			onDone("busy");
 			return;
 		}
 		LlmProfileSettings activeProfile = _settings.ActiveProfile;
 		if (!activeProfile.IsConfigured)
 		{
 			LogProactiveSkipped("unconfigured");
-			Complete(onDone, false);
+			onDone("unconfigured");
+			return;
+		}
+		if (jpeg != null && (!activeProfile.SupportsImageInput || activeProfile != expectedProfile || token.IsCancellationRequested))
+		{
+			onDone("vision_changed");
 			return;
 		}
 		_chatBusy = true;
 		_chatCommitting = false;
-		_chatCancellation = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+		_chatCancellation = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token, token);
 		CancellationTokenSource operation = _chatCancellation;
 		long generation = Interlocked.Increment(ref _chatGeneration);
 		UpdateBusy();
-		_ = SendProactiveAsync(activeProfile, _settings.Revision, cue, _proactivePrompts, generation, operation, onDone, sourceTag);
+		_ = SendProactiveAsync(activeProfile, _settings.Revision, cue, _proactivePrompts, generation, operation, onDone, sourceTag, jpeg, timeout);
 	}
 
-	private async Task SendProactiveAsync(LlmProfileSettings profile, long revision, AmbientCue cue, ProactivePrompts prompts, long generation, CancellationTokenSource operation, Action<bool> onDone, string? sourceTag)
+	private async Task SendProactiveAsync(LlmProfileSettings profile, long revision, AmbientCue cue, ProactivePrompts prompts, long generation, CancellationTokenSource operation, Action<string?> onDone, string? sourceTag, byte[]? jpeg, TimeSpan? timeout)
 	{
-		bool ok = false;
+		string? failure = "publish_failed";
 		try
 		{
 			try
@@ -1465,7 +1532,7 @@ public sealed class LlmConfigurationController : IDisposable
 					string systemPrompt = _conversation.LoadSystemPrompt();
 					ConversationTimeContext time = ConversationTimeContext.From(session.Conversation, DateTimeOffset.Now);
 					string shape = cue.Source == AmbientCueSource.IdleChat ? _topicHistory.Pick(session.SessionId, prompts.TopicShapes) : "";
-					string instruction = ProactiveInstructionBuilder.Build(prompts, cue, session, time, shape, out int recent);
+					string instruction = ProactiveInstructionBuilder.Build(prompts, cue, session, time, shape, out int recent, nativeImage: jpeg != null);
 					IReadOnlyList<ChatMessage> messages = ConversationContextBuilder.BuildProactive(session, instruction, time);
 					// 只补记忆与状态；世界书要按用户输入匹配，主动路径没有输入，先不带。
 					string? memoryReference = ConversationContextBuilder.BuildMemoryReference(session);
@@ -1480,7 +1547,13 @@ public sealed class LlmConfigurationController : IDisposable
 				SpeechLanguage speechLanguage = _speech?.Settings.Language ?? SpeechLanguage.Chinese;
 				bool speechEnabled = _speech?.CanSpeak ?? false;
 				long speechGeneration = _speech?.Generation ?? 0;
-				ParsedChatReply parsedReply = StructuredChatReply.Parse(await _client.CompleteAsync(profile, context.Messages, StructuredChatReply.BuildSystemPrompt(context.SystemPrompt, speechLanguage), operation.Token, speechLanguage == SpeechLanguage.Japanese, context.MemoryReference, context.CurrentReference).ConfigureAwait(continueOnCapturedContext: false), speechLanguage);
+				string prompt = StructuredChatReply.BuildSystemPrompt(context.SystemPrompt, speechLanguage);
+				bool requireJson = speechLanguage == SpeechLanguage.Japanese;
+				string raw = jpeg == null
+					? await _client.CompleteAsync(profile, context.Messages, prompt, operation.Token, requireJson, context.MemoryReference, context.CurrentReference).ConfigureAwait(false)
+					: await _client.CompleteWithImageAsync(profile, context.Messages, jpeg, timeout!.Value, prompt, operation.Token,
+						requireJson, context.MemoryReference, context.CurrentReference).ConfigureAwait(false);
+				ParsedChatReply parsedReply = StructuredChatReply.Parse(raw, speechLanguage);
 				DateTimeOffset receivedAtUtc = DateTimeOffset.UtcNow;
 				operation.Token.ThrowIfCancellationRequested();
 				ActiveConversationSnapshot saved = await Task.Run(() => _activeConversation.AppendAmbientTurn(context.Session.SessionId, context.Session.Conversation.Revision, parsedReply.Text, receivedAtUtc, context.Session.EventsFingerprint, context.Session.ActivationToken)).ConfigureAwait(continueOnCapturedContext: false);
@@ -1505,7 +1578,7 @@ public sealed class LlmConfigurationController : IDisposable
 							IsProactive = true
 						};
 						_output.Publish(output);
-						ok = true;
+						failure = null;
 						_globalStatus = "主动回复已生成，等待气泡显示。";
 						SetGlobalStatus(_globalStatus);
 					}
@@ -1527,15 +1600,23 @@ public sealed class LlmConfigurationController : IDisposable
 			catch (OperationCanceledException)
 			{
 				// 取消也要留痕：以前这里什么都不打，外部只看到 generate_failed，无从排查。
-				LogProactiveSkipped("cancelled");
+				failure = "cancelled";
+				LogProactiveSkipped(failure);
 			}
 			catch (LlmException error)
 			{
-				LogProactiveSkipped((error.Code == "model_required") ? "unconfigured" : error.Code);
+				failure = jpeg != null ? error.StatusCode switch
+				{
+					401 or 403 or 404 => "vision_configuration",
+					400 or 415 or 422 => "image_input_rejected",
+					_ => error.Code
+				} : error.Code;
+				LogProactiveSkipped(failure);
 			}
 			catch (Exception error2)
 			{
-				LogProactiveSkipped("generate_failed; code=" + error2.GetType().Name);
+				failure = "generate_failed";
+				LogProactiveSkipped(failure + "; code=" + error2.GetType().Name);
 			}
 		}
 		finally
@@ -1551,7 +1632,7 @@ public sealed class LlmConfigurationController : IDisposable
 						_chatCancellation = null;
 						UpdateBusy();
 					}
-					Complete(onDone, ok);
+					onDone(failure);
 				}).ConfigureAwait(false);
 			}
 			finally
@@ -1561,20 +1642,7 @@ public sealed class LlmConfigurationController : IDisposable
 		}
 	}
 
-	private static void Complete(Action<bool> onDone, bool ok)
-	{
-		if (onDone == null)
-		{
-			return;
-		}
-		try
-		{
-			onDone(ok);
-		}
-		catch (Exception)
-		{
-		}
-	}
+	internal LlmProfileSettings? NativeScreenProfile => _settings.ActiveProfile.SupportsImageInput ? _settings.ActiveProfile : null;
 
 	internal LlmProfileSettings? GetVisionProfile(string profileId)
 	{

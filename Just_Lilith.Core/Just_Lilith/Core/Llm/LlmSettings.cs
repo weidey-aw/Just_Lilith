@@ -14,8 +14,12 @@ public sealed record LlmSettings
 	[JsonPropertyName("profiles")]
 	public LlmProfileSettings[] Profiles { get; init; } = CreateDefaultProfiles();
 
+	[JsonPropertyName("active_profile_id")]
+	[JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+	public string? ActiveProfileId { get; init; }
+
 	[JsonIgnore]
-	public LlmProfileSettings ActiveProfile => Profiles[0];
+	public LlmProfileSettings ActiveProfile => Profiles.FirstOrDefault(profile => profile.ProfileId == ActiveProfileId) ?? Profiles[0];
 
 	public const int CurrentSchemaVersion = 2;
 

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Text;
 using BepInEx;
 using BepInEx.Logging;
@@ -86,13 +87,7 @@ internal sealed class ModSettingsWindow
 
 	private readonly string _settingsPath;
 
-	private readonly string _llmSettingsPath;
-
 	private readonly List<InputField> _inputs = new List<InputField>();
-
-	private readonly List<string> _profileIds = new List<string>();
-
-	private readonly List<string> _profileLabels = new List<string>();
 
 	private readonly List<GameObject> _groups = new List<GameObject>();
 
@@ -136,6 +131,12 @@ internal sealed class ModSettingsWindow
 	private InputField _peekDailyInput;
 
 	private Text _visionText;
+	private Button _visionButton;
+	private Text _visionHint;
+	private Button _imageInputButton;
+	private Text _imageInputText;
+	private Text _imageInputHint;
+	private bool _imageInputSaving;
 
 	// 语音
 	private Text _speechToggleText;
@@ -256,7 +257,6 @@ internal sealed class ModSettingsWindow
 		_font = font;
 		_log = log;
 		_settingsPath = Path.Combine(Paths.ConfigPath, ProactiveSettings.FileName);
-		_llmSettingsPath = Path.Combine(Paths.ConfigPath, "local.just_lilith.llm.json");
 	}
 
 	internal bool IsOpen => _page != null && _page.activeSelf;
@@ -283,7 +283,6 @@ internal sealed class ModSettingsWindow
 				return;
 			}
 			LoadSettings();
-			LoadProfiles();
 			_editStatus = "";
 			_page.SetActive(value: true);
 			_page.transform.SetAsLastSibling();
@@ -650,19 +649,27 @@ internal sealed class ModSettingsWindow
 		_peekWeightLabel = CreateText(group, "WeightLabel", "窥屏概率权重", 14, TextAnchor.MiddleLeft, new Vector2(0f, -128f), new Vector2(140f, 30f), FontStyle.Normal, Color.white);
 		_weightInput = CreateInput(group, "WeightInput", "300", new Vector2(150f, -128f), new Vector2(90f, 30f), 4);
 		_peekWeightHint = CreateText(group, "WeightHint", "两种来源均可用时，权重 300 表示约 30% 选窥屏。开口频率由兴趣和额度决定。", 12, TextAnchor.MiddleLeft, new Vector2(252f, -128f), new Vector2(500f, 30f), FontStyle.Normal, Muted);
-		CreateText(group, "VisionLabel", "视觉模型", 14, TextAnchor.MiddleLeft, new Vector2(0f, -170f), new Vector2(140f, 30f), FontStyle.Normal, Color.white);
-		_visionText = CreateButton(group, "VisionChoice", "未配置", new Vector2(150f, -170f), new Vector2(280f, 32f), CycleVisionProfile).GetComponentInChildren<Text>();
-		CreateText(group, "VisionHint", "从已保存的 API 配置中选择", 12, TextAnchor.MiddleLeft, new Vector2(440f, -170f), new Vector2(312f, 30f), FontStyle.Normal, Muted);
-		CreateText(group, "PeekIntervalLabel", "最小间隔（秒）", 14, TextAnchor.MiddleLeft, new Vector2(0f, -212f), new Vector2(140f, 30f), FontStyle.Normal, Color.white);
-		_peekIntervalInput = CreateInput(group, "PeekIntervalInput", "300", new Vector2(150f, -212f), new Vector2(110f, 30f), 6);
-		CreateText(group, "PeekIntervalHint", "适用于自动选来源的窥屏，0 = 不限制", 12, TextAnchor.MiddleLeft, new Vector2(272f, -212f), new Vector2(480f, 30f), FontStyle.Normal, Muted);
-		CreateText(group, "PeekDailyLabel", "每天上限", 14, TextAnchor.MiddleLeft, new Vector2(0f, -254f), new Vector2(140f, 30f), FontStyle.Normal, Color.white);
-		_peekDailyInput = CreateInput(group, "PeekDailyInput", "20", new Vector2(150f, -254f), new Vector2(90f, 30f), 4);
-		CreateText(group, "PeekDailyHint", "本地零点重置。活动和手动窥屏各自计数。", 12, TextAnchor.MiddleLeft, new Vector2(252f, -254f), new Vector2(480f, 30f), FontStyle.Normal, Muted);
-		CreateButton(group, "SavePeek", "保存窥屏设置", new Vector2(0f, -298f), new Vector2(180f, 34f), SavePeek);
-		CreateButton(group, "TestPeekNow", "现在试一次窥屏", new Vector2(200f, -298f), new Vector2(180f, 34f), TestPeekNow);
-		CreateText(group, "PeekCoupling", "窥屏需要开启主动对话。手动试用两次至少相隔 10 秒。", 12, TextAnchor.UpperLeft, new Vector2(0f, -342f), new Vector2(ContentWidth, 24f), FontStyle.Normal, Muted);
-		_peekStatusText = CreateText(group, "PeekStatus", "", 13, TextAnchor.UpperLeft, new Vector2(0f, -378f), new Vector2(ContentWidth, 84f), FontStyle.Normal, Color.white);
+		CreateText(group, "ImageInputLabel", "支持识图", 14, TextAnchor.MiddleLeft, new Vector2(0f, -170f), new Vector2(140f, 30f), FontStyle.Normal, Color.white);
+		_imageInputButton = CreateButton(group, "NativeImageInput", "已关闭", new Vector2(150f, -170f), new Vector2(160f, 30f), ToggleImageInput);
+		_imageInputText = _imageInputButton.GetComponentInChildren<Text>();
+		_imageInputHint = CreateText(group, "ImageInputHint", "", 12, TextAnchor.MiddleLeft, new Vector2(320f, -170f), new Vector2(432f, 35f), FontStyle.Normal, Muted);
+		CreateText(group, "VisionLabel", "视觉模型", 14, TextAnchor.MiddleLeft, new Vector2(0f, -212f), new Vector2(140f, 30f), FontStyle.Normal, Color.white);
+		_visionButton = CreateButton(group, "VisionChoice", "未配置", new Vector2(150f, -212f), new Vector2(330f, 32f), CycleVisionProfile);
+		_visionText = _visionButton.GetComponentInChildren<Text>();
+		_visionText.resizeTextForBestFit = true;
+		_visionText.resizeTextMinSize = 10;
+		_visionText.resizeTextMaxSize = 14;
+		_visionHint = CreateText(group, "VisionHint", "", 12, TextAnchor.MiddleLeft, new Vector2(490f, -212f), new Vector2(260f, 30f), FontStyle.Normal, Muted);
+		CreateText(group, "PeekIntervalLabel", "最小间隔（秒）", 14, TextAnchor.MiddleLeft, new Vector2(0f, -254f), new Vector2(140f, 30f), FontStyle.Normal, Color.white);
+		_peekIntervalInput = CreateInput(group, "PeekIntervalInput", "300", new Vector2(150f, -254f), new Vector2(110f, 30f), 6);
+		CreateText(group, "PeekIntervalHint", "适用于自动选来源的窥屏，0 = 不限制", 12, TextAnchor.MiddleLeft, new Vector2(272f, -254f), new Vector2(480f, 30f), FontStyle.Normal, Muted);
+		CreateText(group, "PeekDailyLabel", "每天上限", 14, TextAnchor.MiddleLeft, new Vector2(0f, -296f), new Vector2(140f, 30f), FontStyle.Normal, Color.white);
+		_peekDailyInput = CreateInput(group, "PeekDailyInput", "20", new Vector2(150f, -296f), new Vector2(90f, 30f), 4);
+		CreateText(group, "PeekDailyHint", "本地零点重置。活动和手动窥屏各自计数。", 12, TextAnchor.MiddleLeft, new Vector2(252f, -296f), new Vector2(480f, 30f), FontStyle.Normal, Muted);
+		CreateButton(group, "SavePeek", "保存窥屏设置", new Vector2(0f, -340f), new Vector2(180f, 34f), SavePeek);
+		CreateButton(group, "TestPeekNow", "现在试一次窥屏", new Vector2(200f, -340f), new Vector2(180f, 34f), TestPeekNow);
+		CreateText(group, "PeekCoupling", "窥屏需要开启主动对话。手动试用两次至少相隔 10 秒。", 12, TextAnchor.UpperLeft, new Vector2(0f, -384f), new Vector2(ContentWidth, 24f), FontStyle.Normal, Muted);
+		_peekStatusText = CreateText(group, "PeekStatus", "", 13, TextAnchor.UpperLeft, new Vector2(0f, -420f), new Vector2(ContentWidth, 84f), FontStyle.Normal, Color.white);
 		_peekStatusText.horizontalOverflow = HorizontalWrapMode.Wrap;
 	}
 
@@ -831,34 +838,6 @@ internal sealed class ModSettingsWindow
 		}
 	}
 
-	private void LoadProfiles()
-	{
-		_profileIds.Clear();
-		_profileLabels.Clear();
-		try
-		{
-			LlmSettings llm = new LlmSettingsStore(_llmSettingsPath).Load();
-			if (llm?.Profiles != null)
-			{
-				foreach (LlmProfileSettings profile in llm.Profiles)
-				{
-					string id = (profile.ProfileId ?? "").Trim();
-					if (id.Length == 0)
-					{
-						continue;
-					}
-					string name = (profile.DisplayName ?? "").Trim();
-					_profileIds.Add(id);
-					_profileLabels.Add(name.Length == 0 ? id : (name + " (" + id + ")"));
-				}
-			}
-		}
-		catch (Exception error)
-		{
-			Log("state=profiles_unavailable; error=" + error.GetType().Name);
-		}
-	}
-
 	private void RefreshWidgets()
 	{
 		SetTextIfIdle(_intervalInput, _settings.TargetIntervalSeconds.ToString(CultureInfo.InvariantCulture));
@@ -887,6 +866,7 @@ internal sealed class ModSettingsWindow
 	{
 		if (_activeGroup == 6 && _peekStatusText != null)
 		{
+			RefreshVision();
 			string peekStatus = _owner.ModPeekStatus();
 			if (_peekStatusText.text != peekStatus) _peekStatusText.text = peekStatus;
 		}
@@ -967,18 +947,42 @@ internal sealed class ModSettingsWindow
 
 	private void RefreshVision()
 	{
-		if (_visionText == null)
+		if (_visionText == null) return;
+		IReadOnlyList<LlmProfileSettings> profiles = _owner.ModSavedProfiles();
+		LlmProfileSettings? active = _owner.ModActiveProfile();
+		bool native = active?.SupportsImageInput == true;
+		LlmProfileSettings? selected = native ? active : profiles.FirstOrDefault(profile => profile.ProfileId == _settings.VisionProfileId);
+		string vision = selected != null ? ProfileModelLabel(selected) : "未配置";
+		string state = _imageInputSaving ? "保存中…" : native ? "已开启" : "已关闭";
+		string explanation = active == null ? "等待 API 配置载入" : "跟随聊天 API · " + ProfileModelLabel(active);
+		string hint = native ? "原生多模态由对话模型直接识图" : "选择用于旁白转述的模型";
+		if (_visionText.text != vision) _visionText.text = vision;
+		if (_imageInputText.text != state) _imageInputText.text = state;
+		if (_imageInputHint.text != explanation) _imageInputHint.text = explanation;
+		if (_visionHint.text != hint) _visionHint.text = hint;
+		bool canSelectVision = !native && !_imageInputSaving && profiles.Count > 0;
+		bool canToggleImage = active != null && !_imageInputSaving;
+		if (_visionButton.interactable != canSelectVision) _visionButton.interactable = canSelectVision;
+		if (_imageInputButton.interactable != canToggleImage) _imageInputButton.interactable = canToggleImage;
+		Color visionColor = canSelectVision ? Color.white : Muted;
+		if (_visionText.color != visionColor) _visionText.color = visionColor;
+	}
+
+	private static string ProfileModelLabel(LlmProfileSettings profile) =>
+		$"{profile.DisplayName} ({(string.IsNullOrWhiteSpace(profile.ModelId) ? "未选模型" : profile.ModelId)})";
+
+	private void ToggleImageInput()
+	{
+		if (_imageInputSaving || _owner.ModActiveProfile() is not { } active) return;
+		bool enabled = !active.SupportsImageInput;
+		_imageInputSaving = true;
+		RefreshVision();
+		_owner.ModSetImageInput(active.ProfileId, enabled, error =>
 		{
-			return;
-		}
-		string id = (_settings.VisionProfileId ?? "").Trim();
-		if (id.Length == 0)
-		{
-			_visionText.text = "未配置";
-			return;
-		}
-		int index = _profileIds.IndexOf(id);
-		_visionText.text = ((index >= 0) ? _profileLabels[index] : (id + "（不在配置列表里）"));
+			_imageInputSaving = false;
+			RefreshVision();
+			ReportEdit(error ?? (enabled ? "已为当前聊天 API 开启原生识图" : "已关闭当前聊天 API 的原生识图"), isError: error != null);
+		});
 	}
 
 	private void RefreshIncrementEcho()
@@ -1004,13 +1008,13 @@ internal sealed class ModSettingsWindow
 		builder.Append(" · 期望间隔 ").Append(_settings.TargetIntervalSeconds.ToString(CultureInfo.InvariantCulture)).Append(" 秒");
 		builder.Append("　｜　窥屏：").Append(_settings.Sources.Screen ? "已开启" : "已关闭");
 		builder.Append(" · ").Append(PeekPolicyLabel(_settings.EffectiveSourcePolicy));
-		if (string.IsNullOrWhiteSpace(_settings.VisionProfileId))
+		if (_owner.ModActiveProfile()?.SupportsImageInput == true)
+		{
+			builder.Append(" · 原生识图");
+		}
+		else if (string.IsNullOrWhiteSpace(_settings.VisionProfileId))
 		{
 			builder.Append(" · 视觉模型未配置");
-		}
-		else
-		{
-			builder.Append(" · 视觉模型 ").Append(_settings.VisionProfileId.Trim());
 		}
 		if (_settings.Sources.Screen && !_settings.Enabled)
 		{
@@ -1461,15 +1465,16 @@ internal sealed class ModSettingsWindow
 	{
 		try
 		{
-			string current = (_settings.VisionProfileId ?? "").Trim();
-			int index = _profileIds.IndexOf(current);
-			int next = index + 1;
-			string nextId = ((next >= _profileIds.Count) ? "" : _profileIds[next]);
+			IReadOnlyList<LlmProfileSettings> profiles = _owner.ModSavedProfiles();
+			if (profiles.Count == 0 || _owner.ModActiveProfile()?.SupportsImageInput == true || _imageInputSaving) return;
+			int next = Array.FindIndex(profiles.ToArray(), profile => profile.ProfileId == _settings.VisionProfileId) + 1;
+			LlmProfileSettings? selected = next < profiles.Count ? profiles[next] : null;
+			string nextId = selected?.ProfileId ?? "";
 			ProactiveSettings updated = _settings with
 			{
 				VisionProfileId = nextId
 			};
-			Commit(updated, nextId.Length == 0 ? "视觉模型已清空（只能走普通话题）" : ("视觉模型：" + nextId));
+			Commit(updated, selected == null ? "已清空视觉模型" : "视觉模型：" + ProfileModelLabel(selected));
 		}
 		catch (Exception error)
 		{
@@ -1542,7 +1547,6 @@ internal sealed class ModSettingsWindow
 		try
 		{
 			LoadSettings();
-			LoadProfiles();
 			RefreshWidgets();
 			ReportEdit("已从磁盘重新载入", isError: false);
 		}

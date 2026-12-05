@@ -6,6 +6,14 @@ namespace Just_Lilith.Unity.Ui;
 
 public sealed class LlmConfigurationCallbacks
 {
+	internal Func<IReadOnlyList<LlmProfileSettings>>? SavedProfilesRequested { get; init; }
+
+	internal Func<LlmProfileSettings?>? ActiveProfileRequested { get; init; }
+
+	internal Action<string>? ActivateProfileRequested { get; init; }
+
+	internal Action<string, bool, Action<string?>>? SetImageInputRequested { get; init; }
+
 	public Action<LlmProfileDraft>? SaveProfileRequested { get; init; }
 
 	public Action<string>? RefreshProfileRequested { get; init; }

@@ -11,7 +11,7 @@ public static class ProactiveInstructionBuilder
 	private static readonly Regex Placeholder = new(@"\{[a-z_]+\}", RegexOptions.CultureInvariant);
 
 	public static string Build(ProactivePrompts prompts, AmbientCue cue, ActiveConversationSnapshot session,
-		ConversationTimeContext time, string shape, out int recentCount)
+		ConversationTimeContext time, string shape, out int recentCount, bool nativeImage = false)
 	{
 		string[] recent = session.Conversation.Turns.Where(turn => turn.IsAmbient)
 			.Select(turn => Compact(turn.Assistant)).Where(text => text.Length != 0).TakeLast(5).ToArray();
@@ -37,12 +37,13 @@ public static class ProactiveInstructionBuilder
 		}
 		if (cue.Source == AmbientCueSource.Screen)
 		{
-			string instruction = Replace(prompts.ScreenCueInstruction, values);
-			if (!prompts.ScreenCueInstruction.Contains("{captured_at}", StringComparison.Ordinal))
+			string template = nativeImage ? prompts.ScreenNativeInstruction : prompts.ScreenCueInstruction;
+			string instruction = Replace(template, values);
+			if (!template.Contains("{captured_at}", StringComparison.Ordinal))
 			{
 				instruction = $"画面拍摄于 {values["{captured_at}"]}。\n" + instruction;
 			}
-			if (recentClause.Length != 0 && !prompts.ScreenCueInstruction.Contains("{recent_clause}", StringComparison.Ordinal))
+			if (recentClause.Length != 0 && !template.Contains("{recent_clause}", StringComparison.Ordinal))
 			{
 				instruction += "\n" + recentClause;
 			}

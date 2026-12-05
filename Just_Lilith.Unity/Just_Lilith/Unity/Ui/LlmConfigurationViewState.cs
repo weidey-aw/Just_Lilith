@@ -11,5 +11,5 @@ public sealed class LlmConfigurationViewState
 
 	public string Reply { get; init; } = "";
 
-	public string ActiveSummary { get; init; } = "顶部配置尚未完成。";
+	public string ActiveSummary { get; init; } = "生效配置尚未完成。";
 }

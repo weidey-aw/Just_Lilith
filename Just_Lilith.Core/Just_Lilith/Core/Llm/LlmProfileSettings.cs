@@ -19,6 +19,9 @@ public sealed record LlmProfileSettings
 	[JsonPropertyName("model_id")]
 	public string ModelId { get; init; } = "";
 
+	[JsonPropertyName("supports_image_input")]
+	public bool SupportsImageInput { get; init; }
+
 	[JsonPropertyName("api_format")]
 	public LlmApiFormat ApiFormat { get; init; }
 
